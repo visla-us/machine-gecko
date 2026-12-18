@@ -114,7 +114,7 @@ func failedLoginFindings(r *runner) ([]model.Finding, string) {
 	if err != nil {
 		lowerErr := strings.ToLower(errOut)
 		if strings.Contains(lowerErr, "permission") || strings.Contains(lowerErr, "denied") || strings.Contains(lowerErr, "root") {
-			return nil, "失败登录记录 (/var/log/btmp) 需要 sudo 读取（lastb）"
+			return nil, "失败登录记录 (/var/log/btmp) 需要 sudo 读取（lastb；请在终端运行 sudo \"$(command -v gecko)\" check --json）"
 		}
 		return nil, ""
 	}

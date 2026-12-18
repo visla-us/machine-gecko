@@ -20,6 +20,18 @@
 | `CHECKS.md` | 当前检查项目录：每个检查项的 kind、严重度、触发条件、证据字段与权限 |
 | `scripts/release.sh` | 产物构建（4 平台二进制 + skill 包 + `SHA256SUMS`） |
 
+## 环境与构建
+
+- Go 1.24.11+，**零第三方依赖**（`go.mod` 不引入外部模块），release 使用 `CGO_ENABLED=0` 构建
+- 常用命令：
+
+```bash
+go build -o gecko .            # 本机构建
+go vet ./...
+go test ./...
+GOOS=linux GOARCH=amd64 go build -o /tmp/gecko-linux .
+```
+
 ## 数据流
 
 ```
@@ -61,8 +73,8 @@ go run . check --only <你的检查项> --json
 - **命令必须通过 `execx.Run` 或 `r.runPriv`**：带超时，禁止 `sh -c` 拼接字符串；解析系统命令输出时依赖 `LC_ALL=C`（`execx` 已设置）。
 - **不读敏感内容**：不读私钥、keychain、浏览器数据、环境变量值；只读检查所需的最小文件集合/元数据。
 - **权限如实上报**：能用 `r.readFilePriv(path, limit)` / `r.runPriv` 的优先用；拿不到权限就 `skipped` 或 `note`，绝不当作"正常"。
-- **不要自己处理 sudo 密码**：只走 `r.runPriv`（`sudo -n`），凭据由用户 `sudo -v` 或 `sudo gecko check` 提供。
-- **主目录用 `r.home`**：`sudo gecko check` 下 `resolveHome()` 会解析调用者的 `$HOME`，不要直接用 `os.UserHomeDir()`；基线默认路径也必须复用 `resolveHome()`，确保 sudo 保存与普通检查加载同一个文件。
+- **不要自己处理 sudo 密码**：只走 `r.runPriv`（`sudo -n`），凭据由用户 `sudo -v` 或 `sudo "$(command -v gecko)" check` 提供。
+- **主目录用 `r.home`**：`sudo "$(command -v gecko)" check` 下 `resolveHome()` 会解析调用者的 `$HOME`，不要直接用 `os.UserHomeDir()`；基线默认路径也必须复用 `resolveHome()`，确保 sudo 保存与普通检查加载同一个文件。
 - **sudo 相关测试**：`--sudo` 路径只做只读命令；不要引入交互式提示。
 
 ## 判定标准（严重度）
@@ -107,3 +119,34 @@ go run . check --only <你的检查项> --json
 - [ ] 多条结果有合并与上限；缺权限走 `skipped` / `note`
 - [ ] `CHECKS.md`、`README.md`、`skill/SKILL.md`（严重度与报告提示）、`RELEASE_NOTES.md` 已更新
 - [ ] 新增/修改的判定函数有单元测试，测试不依赖宿主机状态
+
+## JSON 输出与脱敏（实现位置）
+
+- Schema 定义在 `internal/model/model.go`；完整字段与 kind 见 [CHECKS.md](CHECKS.md)
+- `internal/redact` 在输出前清理凭据类字符串（token、JWT、`KEY=value`、`--token`、URL 凭据等，上限 400 字符）；`finding()` 构造时清理一次，`redact.SanitizeReport` 再对 `Host` / `Core` / `Checks` / `Posture` / `Findings` 全量清理一遍，新字段必须走同一出口
+- 只读与隐私红线、误报标准见上文；新增检查不要读取私钥、keychain、浏览器数据、环境变量值
+
+## 发布流程（维护者）
+
+```bash
+# 1. 更新版本号与文档
+#    main.go: var version = "x.y.z"
+#    install.sh: default_version="x.y.z"
+#    scripts/release.sh: VERSION 默认值
+#    README.md / CHECKS.md / RELEASE_NOTES.md
+# 2. 构建并验证产物
+VERSION=x.y.z ./scripts/release.sh
+# 3. 提交并打 tag
+git add -A && git commit -m "release: vx.y.z"
+git tag vx.y.z
+git push origin master --tags
+# 4. 创建 Release（上传 dist/ 全部资产）
+gh release create vx.y.z dist/gecko-* dist/machine-gecko-skill.tar.gz \
+  dist/SHA256SUMS dist/install.sh dist/RELEASE_NOTES.md \
+  --title "machine-gecko vx.y.z" --notes-file RELEASE_NOTES.md
+```
+
+- `dist/` 被 `.gitignore` 忽略：仓库只放源码，Release 页面托管二进制/skill 包/安装脚本
+- `install.sh` 的 `DEFAULT_RELEASE_BASE` 指向 `https://github.com/visla-us/machine-gecko/releases/download`，远程安装自动拼接 `/v<version>`；`install.sh` 同时作为 Release 资产上传，`releases/latest/download/install.sh` 用于更新
+- 覆盖升级：`install.sh` 原子替换二进制、重建 skill 目录并更新软链，`~/.local/state/gecko/baseline.json` 保留；修改安装逻辑后要用临时 `HOME` 连续安装两次验证
+- 发布前检查：`git grep` 无个人用户名/内网 IP/内部工具名；`tar -tvzf dist/machine-gecko-skill.tar.gz` 属主为 `root root`（`release.sh` 已加 `--uid/--gid/--uname/--gname`）；4 个二进制 `strings` 无个人/公司信息

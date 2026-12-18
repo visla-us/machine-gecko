@@ -12,9 +12,9 @@
 #   GECKO_BIN_DIR       二进制目录（默认 $HOME/.local/bin）
 #   KABI_BIN_DIR        兼容旧约定，作为 GECKO_BIN_DIR 的候选
 #   GECKO_SKILLS_DIR    agent skills 目录（默认 $HOME/.agents/skills）
-#   GECKO_VERSION       remote 模式的版本（默认 0.1.0）
+#   GECKO_VERSION       remote 模式的版本（默认 0.1.1）
 #   GECKO_RELEASE_BASE  release 资源目录（覆盖内置默认值），例如
-#                       https://host/org/machine-gecko/releases/download/v0.1.0
+#                       https://host/org/machine-gecko/releases/download/v0.1.1
 #
 # 用法：
 #   install.sh [--uninstall]
@@ -27,7 +27,7 @@ set -euo pipefail
 
 name="gecko"
 skill_name="machine-gecko"
-default_version="0.1.0"
+default_version="0.1.1"
 # 维护者：发布前把这里设为 release 下载前缀，例如
 #   https://github.com/<org>/machine-gecko/releases/download
 #（也可在安装时用 GECKO_RELEASE_BASE 覆盖；脚本会自动补上 /v<version>）
@@ -157,6 +157,11 @@ verify_sums() {
 
 detect_platform
 
+existing_version=""
+if [ -x "$bin_dir/$name" ]; then
+  existing_version="$("$bin_dir/$name" --version 2>/dev/null || true)"
+fi
+
 if [ "$local_mode" -eq 0 ]; then
   # Remote mode: fetch a published release.
   version="${GECKO_VERSION:-$default_version}"
@@ -187,6 +192,9 @@ if [ "$local_mode" -eq 0 ]; then
   verify_sums "$tmp" "$asset" machine-gecko-skill.tar.gz
 
   step "安装二进制到 $bin_dir/$name"
+  if [ -n "$existing_version" ]; then
+    info "检测到已有安装：${existing_version}，将覆盖更新（保留已有基线）"
+  fi
   mkdir -p "$bin_dir"
   install -m 0755 "$tmp/$asset" "$bin_dir/.$name.new.$$"
   mv -f "$bin_dir/.$name.new.$$" "$bin_dir/$name"
@@ -209,6 +217,9 @@ else
   fi
 
   step "安装二进制到 $bin_dir/$name"
+  if [ -n "$existing_version" ]; then
+    info "检测到已有安装：${existing_version}，将覆盖更新（保留已有基线）"
+  fi
   mkdir -p "$bin_dir"
   tmp="$bin_dir/.$name.new.$$"
   cleanup() { rm -f "$tmp"; }
@@ -230,6 +241,13 @@ step "验证安装"
 echo
 echo "安装完成：$bin_dir/$name"
 case ":$PATH:" in
-  *":$bin_dir:"*) ;;
-  *) echo "提示：$bin_dir 不在 PATH 中，请加入 PATH 后即可在任意目录运行 gecko" >&2 ;;
+  *":$bin_dir:"*)
+    resolved="$(command -v "$name" 2>/dev/null || true)"
+    if [ -n "$resolved" ] && [ "$resolved" != "$bin_dir/$name" ]; then
+      echo "提示：PATH 中优先命中 ${resolved}，而不是新安装的 $bin_dir/${name}；请调整 PATH 或移除旧版本" >&2
+    fi
+    ;;
+  *)
+    echo "提示：$bin_dir 不在 PATH 中，请加入 PATH 后即可在任意目录运行 gecko" >&2
+    ;;
 esac

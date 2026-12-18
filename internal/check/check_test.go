@@ -762,3 +762,64 @@ func TestParseRpmVerify(t *testing.T) {
 		t.Fatalf("severities = %q, %q", fs[0].Severity, fs[1].Severity)
 	}
 }
+
+func TestBaselineUnreadableIsReported(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permission checks")
+	}
+	home := t.TempDir()
+	r := &runner{home: home, host: model.Host{OS: "macos", Hostname: "testhost"}, stats: map[string]int{}}
+
+	// A missing baseline is a normal state and must stay silent.
+	missing := filepath.Join(t.TempDir(), "missing.json")
+	if _, note, _ := baselineDiff(r, missing, false); note != "" {
+		t.Fatalf("missing baseline should stay silent, got note %q", note)
+	}
+	if baselineExistsOrLocked(missing) {
+		t.Fatal("baselineExistsOrLocked should be false for a missing path")
+	}
+
+	// An existing but unreadable baseline (e.g. root-owned after a sudo save)
+	// must be reported instead of silently skipping the comparison.
+	dir := t.TempDir()
+	bpath := filepath.Join(dir, "baseline.json")
+	if err := os.WriteFile(bpath, []byte(`{"schema":1,"files":{}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	if !baselineExistsOrLocked(bpath) {
+		t.Fatal("baselineExistsOrLocked should keep a permission-locked path")
+	}
+	if _, note, _ := baselineDiff(r, bpath, false); !strings.Contains(note, "不可读") {
+		t.Fatalf("unreadable baseline note = %q, want 不可读", note)
+	}
+}
+
+func TestSudoOwnerIDsRequiresSudo(t *testing.T) {
+	t.Setenv("SUDO_USER", "")
+	t.Setenv("SUDO_UID", "")
+	t.Setenv("SUDO_GID", "")
+	if _, _, ok := sudoOwnerIDs(); ok {
+		t.Fatal("sudoOwnerIDs should be false without sudo environment")
+	}
+
+	if os.Geteuid() != 0 {
+		t.Setenv("SUDO_USER", "someone")
+		t.Setenv("SUDO_UID", "1000")
+		t.Setenv("SUDO_GID", "1000")
+		if _, _, ok := sudoOwnerIDs(); ok {
+			t.Fatal("sudoOwnerIDs should be false when not running as root")
+		}
+	}
+
+	t.Setenv("SUDO_USER", "someone")
+	t.Setenv("SUDO_UID", "not-a-number")
+	t.Setenv("SUDO_GID", "1000")
+	if _, _, ok := sudoOwnerIDs(); ok {
+		t.Fatal("sudoOwnerIDs should reject a non-numeric SUDO_UID")
+	}
+}

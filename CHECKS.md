@@ -1,6 +1,6 @@
 # 当前检查项目录
 
-本版本（v0.1.0）共 8 个检查项，按 `checks[]` 顺序列出。finding `kind` 的命名统一为 `<检查项 ID>.<事件>`；`posture` 不产生 finding，只写入 `posture[]`。新增/修改检查项的流程与规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+本版本（v0.1.1）共 8 个检查项，按 `checks[]` 顺序列出。finding `kind` 的命名统一为 `<检查项 ID>.<事件>`；`posture` 不产生 finding，只写入 `posture[]`。新增/修改检查项的流程与规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 总览
 
@@ -127,3 +127,44 @@
 - `posture[].status`：`ok`、`disabled`、`unknown`。
 - `findings[].severity`：`high` > `review` > `info` 排序输出。
 - `core`：面向用户展示的正常态概览（`accounts`、`remote`、`listeners`、`persistence`、`integrity`），字段定义见 `internal/model/model.go`。
+
+## JSON 结构（schema 1）
+
+```json
+{
+  "schema": 1,
+  "tool": "gecko",
+  "version": "0.1.1",
+  "collected_at": "2026-12-18T11:15:01+08:00",
+  "host": {"os": "macos", "version": "15.8.1", "arch": "arm64", "hostname": "Example-Mac", "user": "alice"},
+  "core": {
+    "accounts": {"local_users": ["alice(501)"], "admin_members": ["_mbsetupuser", "alice", "root"], "guest_enabled": false, "sudoers_checked": false, "sudoers_nopasswd": 0, "remote_logins": 0},
+    "remote": {"remote_login_enabled": false, "sshd_listening": [], "authorized_keys": 0, "ssh_permissions_ok": true, "remote_desktop_running": [], "remote_desktop_installed": []},
+    "listeners": {"total": 29, "loopback": 25, "non_loopback": 4, "items": [{"addr": "*:8899", "port": 8899, "pid": 69220, "process": "Python", "served_dir": "/tmp", "uptime": "30d19h", "severity": "high", "kind": "listeners.exposed_file_server"}]},
+    "persistence": {"launch_items": 5, "btm_items": 21, "cron_entries": 0},
+    "integrity": {"hosts_entries": 0, "hosts_hijacks": 0, "shell_rc_flagged": 0, "baseline_loaded": false}
+  },
+  "checks": [
+    {"id": "accounts_login", "description": "账号、权限与登录历史", "status": "ok", "note": "需要 sudo 权限读取 /etc/sudoers（请在终端运行 sudo \"$(command -v gecko)\" check --json 获取提权后的结果）", "findings": 2, "high": 0, "review": 0, "info": 2},
+    {"id": "privacy_grants", "description": "macOS 隐私授权（TCC）", "status": "skipped", "reason": "无法读取 TCC 权限库…", "findings": 0, "high": 0, "review": 0, "info": 0}
+  ],
+  "posture": [
+    {"name": "sip", "status": "ok", "detail": "enabled"},
+    {"name": "filevault", "status": "disabled", "detail": "off"}
+  ],
+  "findings": [
+    {
+      "kind": "listeners.exposed_file_server",
+      "check": "listeners",
+      "severity": "high",
+      "title": "非回环文件服务：*:8899 (pid 69220 Python)",
+      "detail": "…",
+      "evidence": {"addr": "*:8899", "port": 8899, "pid": 69220, "cmdline": "python3 -m http.server 8899 --directory /tmp", "cwd": "/private/tmp", "served_dir": "/tmp", "uptime": "30d19h"}
+    }
+  ],
+  "stats": {"processes": 637, "listeners_total": 29}
+}
+```
+
+- `core`：面向用户展示的正常态概览；`checks[]`：`status`（`ok`/`skipped`）、`description`、`findings` 与 `high`/`review`/`info` 计数、`note`；`posture[]` 仅加固建议；`findings[]` 按 `high` > `review` > `info` 排序；`stats` 为采集计数。
+- 所有输出字符串在打印前经过 `internal/redact` 脱敏与截断（上限 400 字符）。

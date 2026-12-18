@@ -97,7 +97,7 @@ func newRunner(version string, useSudo bool) *runner {
 		stats:     map[string]int{},
 		isRoot:    os.Geteuid() == 0,
 		useSudo:   useSudo,
-		privNote:  "需要 root 权限：用 sudo gecko check，或先 sudo -v 再运行 gecko check --sudo",
+		privNote:  "需要 root 权限：请在终端运行 sudo \"$(command -v gecko)\" check --json",
 		core: model.Core{
 			Accounts: model.CoreAccounts{LocalUsers: []string{}, AdminMembers: []string{}},
 			Remote: model.CoreRemote{
@@ -115,7 +115,7 @@ func newRunner(version string, useSudo bool) *runner {
 			r.priv = true
 			r.privNote = ""
 		} else {
-			r.privNote = "sudo -n 不可用（需要密码或未授权）：先执行 sudo -v 再运行 gecko check --sudo，或直接用 sudo gecko check"
+			r.privNote = "sudo -n 不可用（需要密码或未授权）：请在终端运行 sudo \"$(command -v gecko)\" check --json，或在同一终端 sudo -v 后运行 gecko check --sudo --json"
 		}
 	}
 	loaded := loadProcesses()
@@ -153,8 +153,8 @@ func Run(opts Options) model.Report {
 		if opts.BaselinePath != "" {
 			r.baselinePath = opts.BaselinePath
 			r.baselineExplicit = true
-		} else if _, err := os.Stat(DefaultBaselinePath()); err == nil {
-			r.baselinePath = DefaultBaselinePath()
+		} else if p := DefaultBaselinePath(); baselineExistsOrLocked(p) {
+			r.baselinePath = p
 		}
 	}
 

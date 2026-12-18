@@ -38,7 +38,7 @@ func (r *runner) readFilePriv(path string, limit int) (data []byte, ok bool, not
 		return nil, false, ""
 	}
 	if !r.priv {
-		return nil, false, "需要 sudo 权限读取 " + path + "（可用 sudo gecko check，或先 sudo -v 再 gecko check --sudo）"
+		return nil, false, "需要 sudo 权限读取 " + path + "（请在终端运行 sudo \"$(command -v gecko)\" check --json 获取提权后的结果）"
 	}
 	out, errOut, runErr := r.runPriv(3*time.Second, "cat", path)
 	if runErr != nil {

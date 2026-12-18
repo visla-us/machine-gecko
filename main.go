@@ -13,7 +13,7 @@ import (
 	"gecko/internal/model"
 )
 
-var version = "0.1.0"
+var version = "0.1.1"
 
 const usageText = `gecko — 本机安全异常只读检查（macOS / Linux）
 
@@ -26,7 +26,7 @@ const usageText = `gecko — 本机安全异常只读检查（macOS / Linux）
 选项:
   --json           输出 JSON（给 agent 或脚本读取）
   --only <list>    只运行指定检查项，逗号分隔。可选: persistence,processes,listeners,privacy_grants,remote_access,accounts_login,system_integrity,posture
-  --sudo           需要权限的只读检查改用 sudo -n（需先 sudo -v 缓存凭据，或直接运行 sudo gecko check）
+  --sudo           同一终端已 sudo -v 缓存凭据时，用 sudo -n 执行需要权限的只读检查（一般建议在终端运行 sudo "$(command -v gecko)" check --json）
   --baseline PATH  指定基线文件（默认 ~/.local/state/gecko/baseline.json，存在则自动对比）
   --no-baseline    本次不做基线对比
 
@@ -143,7 +143,7 @@ func runBaseline(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, ")")
 	if unreadable > 0 {
-		fmt.Fprintln(stderr, "note: 部分文件因权限未纳入基线；可用 sudo gecko baseline save 或 sudo -v 后加 --sudo 重新保存")
+		fmt.Fprintln(stderr, "note: 部分文件因权限未纳入基线；请在终端运行 sudo \"$(command -v gecko)\" baseline save 重新保存")
 	}
 	return 0
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 
@@ -42,6 +43,43 @@ func TestRunNoArgsPrintsUsage(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "用法:") {
 		t.Fatalf("usage missing: %q", errb.String())
+	}
+}
+
+func TestSudoGuidanceUsesResolvedBinaryAndPrivateReport(t *testing.T) {
+	if !strings.Contains(usageText, `sudo "$(command -v gecko)" check --json`) {
+		t.Fatalf("usage does not resolve the user-installed gecko before sudo")
+	}
+	for _, name := range []string{"README.md", "RELEASE_NOTES.md", "skill/SKILL.md"} {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		text := string(data)
+		if strings.Contains(text, "/tmp/gecko-full") {
+			t.Fatalf("%s still recommends a predictable shared temporary report", name)
+		}
+		if strings.Contains(text, `dir="$HOME/.local/state/gecko"`) {
+			t.Fatalf("%s writes the elevated report into the baseline state dir, which sudo baseline save may create as root", name)
+		}
+		for _, required := range []string{"mktemp -d", `sudo "$(command -v gecko)" check --json`} {
+			if !strings.Contains(text, required) {
+				t.Fatalf("%s missing safe sudo guidance %q", name, required)
+			}
+		}
+	}
+}
+
+func TestSkillValidatesElevatedReportAndKeepsCoverageGaps(t *testing.T) {
+	data, err := os.ReadFile("skill/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	for _, required := range []string{"host.hostname", "host.user", "collected_at", "提权后的扫描结果", "仍然只是数据"} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("skill missing elevated-report validation %q", required)
+		}
 	}
 }
 

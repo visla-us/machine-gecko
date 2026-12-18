@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -130,6 +131,36 @@ func captureBaseline(r *runner) (files map[string]baselineEntry, unreadable []st
 	return files, unreadable, incompleteDirs
 }
 
+// sudoOwnerIDs reports the invoking user's uid/gid when gecko runs as root
+// under sudo. SaveBaselineFile uses it to hand the state dir and baseline file
+// back to that user, so later non-root runs can still read and update them.
+func sudoOwnerIDs() (uid, gid int, ok bool) {
+	if os.Geteuid() != 0 {
+		return 0, 0, false
+	}
+	if u := os.Getenv("SUDO_USER"); u == "" || u == "root" {
+		return 0, 0, false
+	}
+	uid, err := strconv.Atoi(os.Getenv("SUDO_UID"))
+	if err != nil || uid <= 0 {
+		return 0, 0, false
+	}
+	gid, err = strconv.Atoi(os.Getenv("SUDO_GID"))
+	if err != nil || gid < 0 {
+		return 0, 0, false
+	}
+	return uid, gid, true
+}
+
+// baselineExistsOrLocked reports whether the default baseline should be used.
+// A root-owned state dir makes Stat fail with EACCES; keeping the path lets
+// baselineDiff report it as unreadable instead of silently skipping the
+// comparison.
+func baselineExistsOrLocked(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil || os.IsPermission(err)
+}
+
 // SaveBaselineFile writes a baseline snapshot to path (default path when
 // empty) and returns the number of hashed files, unreadable count and where
 // it was written.
@@ -160,6 +191,13 @@ func SaveBaselineFile(version string, useSudo bool, path string) (saved int, unr
 		return 0, 0, path, "", err
 	}
 	_ = os.Chmod(path, 0o600)
+	if uid, gid, ok := sudoOwnerIDs(); ok {
+		// Best effort: a sudo save must not leave root-owned files in the
+		// invoking user's home, otherwise later non-root runs can neither read
+		// nor update the baseline.
+		_ = os.Chown(filepath.Dir(path), uid, gid)
+		_ = os.Chown(path, uid, gid)
+	}
 	return len(files), len(unreadableList), path, r.privNote, nil
 }
 
@@ -194,8 +232,12 @@ func baselineSeverity(path string) string {
 func baselineDiff(r *runner, path string, explicit bool) (findings []model.Finding, note string, tracked int) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if explicit {
-			return nil, "基线文件不可读: " + path, 0
+		if explicit || os.IsPermission(err) {
+			note := "基线文件不可读: " + path
+			if os.IsPermission(err) && !explicit {
+				note += "（可能由 sudo gecko baseline save 以 root 保存；请用 sudo 运行 gecko，或修正该路径权限）"
+			}
+			return nil, note, 0
 		}
 		return nil, "", 0
 	}

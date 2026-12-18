@@ -51,7 +51,7 @@ func runPosture(r *runner) checkRun {
 		out, errOut, err := r.runPriv(5*time.Second, "ufw", "status")
 		switch {
 		case errors.Is(err, errNoPriv):
-			res.addPosture("firewall", "unknown", "查看 ufw 状态需要 root 权限（可用 sudo gecko check 或 --sudo）")
+			res.addPosture("firewall", "unknown", "查看 ufw 状态需要 root 权限（请在终端运行 sudo \"$(command -v gecko)\" check --json）")
 		case err != nil:
 			msg := firstLine(errOut)
 			if msg == "" {
