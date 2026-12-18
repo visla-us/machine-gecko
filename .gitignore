@@ -1,0 +1,5 @@
+/gecko
+/dist/
+.DS_Store
+*.baseline.json
+

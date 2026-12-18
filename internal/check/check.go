@@ -1,0 +1,334 @@
+// Package check runs gecko's read-only machine checks and returns a report.
+package check
+
+import (
+	"os"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"gecko/internal/execx"
+	"gecko/internal/model"
+	"gecko/internal/redact"
+)
+
+type Options struct {
+	Version      string
+	Only         []string
+	UseSudo      bool
+	BaselinePath string
+	NoBaseline   bool
+}
+
+// checkIDs is also the order checks appear in the report.
+var checkIDs = []string{
+	"persistence", "processes", "listeners", "privacy_grants",
+	"remote_access", "accounts_login", "system_integrity", "posture",
+}
+
+// IDs returns the supported check identifiers.
+func IDs() []string { return append([]string(nil), checkIDs...) }
+
+// ValidID reports whether id is a supported check identifier.
+func ValidID(id string) bool {
+	for _, c := range checkIDs {
+		if c == id {
+			return true
+		}
+	}
+	return false
+}
+
+type runner struct {
+	version   string
+	home      string
+	host      model.Host
+	procs     []Proc
+	procErr   error
+	procNotes []string
+	procExe   map[int]string
+	procByPID map[int]Proc
+	stats     map[string]int
+
+	isRoot           bool
+	useSudo          bool
+	priv             bool
+	privNote         string
+	baselinePath     string
+	baselineExplicit bool
+	core             model.Core
+}
+
+type checkRun struct {
+	status   string // "" means ok
+	reason   string
+	note     string
+	findings []model.Finding
+	posture  []model.PostureItem
+}
+
+func skipped(reason string) checkRun {
+	return checkRun{status: "skipped", reason: reason}
+}
+
+// resolveHome returns the invoking user's home even when running under sudo
+// (sudo resets HOME to /root on Linux).
+func resolveHome() string {
+	if os.Geteuid() == 0 {
+		if u := os.Getenv("SUDO_USER"); u != "" && u != "root" {
+			if h := homeOfUser(u); h != "" {
+				return h
+			}
+		}
+	}
+	home, _ := os.UserHomeDir()
+	return home
+}
+
+func newRunner(version string, useSudo bool) *runner {
+	home := resolveHome()
+	r := &runner{
+		version:   version,
+		home:      home,
+		host:      hostInfo(),
+		procExe:   map[int]string{},
+		procByPID: map[int]Proc{},
+		stats:     map[string]int{},
+		isRoot:    os.Geteuid() == 0,
+		useSudo:   useSudo,
+		privNote:  "需要 root 权限：用 sudo gecko check，或先 sudo -v 再运行 gecko check --sudo",
+		core: model.Core{
+			Accounts: model.CoreAccounts{LocalUsers: []string{}, AdminMembers: []string{}},
+			Remote: model.CoreRemote{
+				SSHDListening:          []string{},
+				RemoteDesktopRunning:   []string{},
+				RemoteDesktopInstalled: []string{},
+			},
+			Listeners: model.CoreListeners{Items: []model.CoreListenerItem{}},
+		},
+	}
+	if r.isRoot {
+		r.priv = true
+	} else if useSudo {
+		if _, _, err := execx.Run(2*time.Second, "sudo", "-n", "true"); err == nil {
+			r.priv = true
+			r.privNote = ""
+		} else {
+			r.privNote = "sudo -n 不可用（需要密码或未授权）：先执行 sudo -v 再运行 gecko check --sudo，或直接用 sudo gecko check"
+		}
+	}
+	loaded := loadProcesses()
+	r.procs = loaded.procs
+	r.procErr = loaded.err
+	r.procNotes = loaded.notes
+	for _, p := range r.procs {
+		if p.Exe != "" {
+			r.procExe[p.PID] = p.Exe
+		}
+		r.procByPID[p.PID] = p
+	}
+	return r
+}
+
+// Run executes the selected checks (all when Only is empty) and returns the
+// assembled report.
+func Run(opts Options) model.Report {
+	rep := model.Report{
+		Schema:      1,
+		Tool:        "gecko",
+		Version:     opts.Version,
+		CollectedAt: time.Now().Format(time.RFC3339),
+		Findings:    []model.Finding{},
+		Checks:      []model.Check{},
+		Posture:     []model.PostureItem{},
+	}
+
+	r := newRunner(opts.Version, opts.UseSudo)
+	rep.Host = r.host
+	rep.Stats = r.stats
+	r.stats["processes"] = len(r.procs)
+
+	if !opts.NoBaseline {
+		if opts.BaselinePath != "" {
+			r.baselinePath = opts.BaselinePath
+			r.baselineExplicit = true
+		} else if _, err := os.Stat(DefaultBaselinePath()); err == nil {
+			r.baselinePath = DefaultBaselinePath()
+		}
+	}
+
+	selected := map[string]bool{}
+	if len(opts.Only) == 0 {
+		for _, id := range checkIDs {
+			selected[id] = true
+		}
+	} else {
+		for _, id := range opts.Only {
+			selected[id] = true
+		}
+	}
+
+	for _, id := range checkIDs {
+		if !selected[id] {
+			continue
+		}
+		var res checkRun
+		switch id {
+		case "persistence":
+			res = runPersistence(r)
+		case "processes":
+			res = runProcesses(r)
+		case "listeners":
+			res = runListeners(r)
+		case "privacy_grants":
+			res = runPrivacy(r)
+		case "remote_access":
+			res = runRemoteAccess(r)
+		case "accounts_login":
+			res = runAccounts(r)
+		case "system_integrity":
+			res = runIntegrity(r)
+		case "posture":
+			res = runPosture(r)
+		}
+		if res.status == "" {
+			res.status = "ok"
+		}
+		chk := model.Check{
+			ID:          id,
+			Description: checkDescriptions[id],
+			Status:      res.status,
+			Reason:      redact.Clean(res.reason),
+			Note:        redact.Clean(res.note),
+			Count:       len(res.findings),
+		}
+		for _, f := range res.findings {
+			switch f.Severity {
+			case model.SeverityHigh:
+				chk.High++
+			case model.SeverityReview:
+				chk.Review++
+			case model.SeverityInfo:
+				chk.Info++
+			}
+		}
+		rep.Checks = append(rep.Checks, chk)
+		rep.Findings = append(rep.Findings, res.findings...)
+		rep.Posture = append(rep.Posture, res.posture...)
+	}
+
+	r.core.Persistence = model.CorePersistence{
+		LaunchItems:     r.stats["launch_items_scanned"],
+		BTMItems:        r.stats["btm_items"],
+		CronEntries:     r.stats["cron_entries_scanned"],
+		PeriodicScripts: r.stats["periodic_scanned"],
+		SystemdUnits:    r.stats["systemd_units_scanned"],
+		SystemdTimers:   r.stats["systemd_timers_scanned"],
+		XDGAutostart:    r.stats["xdg_autostart_scanned"],
+	}
+	r.core.Integrity.ShellRCFlagged = r.stats["shell_rc_flagged"]
+	if r.stats["baseline_files"] > 0 {
+		r.core.Integrity.BaselineLoaded = true
+		r.core.Integrity.BaselineFiles = r.stats["baseline_files"]
+	}
+	rep.Core = r.core
+
+	sortFindings(rep.Findings)
+	if len(rep.Stats) == 0 {
+		rep.Stats = nil
+	}
+	redact.SanitizeReport(&rep)
+	return rep
+}
+
+var checkDescriptions = map[string]string{
+	"persistence":      "启动项、定时任务、SSH 公钥",
+	"processes":        "可疑进程与解释器脚本",
+	"listeners":        "对外监听端口与服务",
+	"privacy_grants":   "macOS 隐私授权（TCC）",
+	"remote_access":    "远程桌面与远程登录",
+	"accounts_login":   "账号、权限与登录历史",
+	"system_integrity": "系统文件与基线完整性",
+	"posture":          "系统防护配置（加固建议）",
+}
+
+var severityRank = map[string]int{
+	model.SeverityHigh:   0,
+	model.SeverityReview: 1,
+	model.SeverityInfo:   2,
+}
+
+var checkRank = map[string]int{
+	"persistence":      0,
+	"processes":        1,
+	"listeners":        2,
+	"privacy_grants":   3,
+	"remote_access":    4,
+	"accounts_login":   5,
+	"system_integrity": 6,
+	"posture":          7,
+}
+
+func sortFindings(findings []model.Finding) {
+	sort.SliceStable(findings, func(i, j int) bool {
+		a, b := findings[i], findings[j]
+		if severityRank[a.Severity] != severityRank[b.Severity] {
+			return severityRank[a.Severity] < severityRank[b.Severity]
+		}
+		if checkRank[a.Check] != checkRank[b.Check] {
+			return checkRank[a.Check] < checkRank[b.Check]
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		return a.Title < b.Title
+	})
+}
+
+// finding builds a redacted finding.
+func finding(check, kind, severity, title, detail string, evidence map[string]any) model.Finding {
+	return model.Finding{
+		Kind:     kind,
+		Check:    check,
+		Severity: severity,
+		Title:    redact.Clean(title),
+		Detail:   redact.Clean(detail),
+		Evidence: redact.Evidence(evidence),
+	}
+}
+
+// firstLine returns the first non-empty line of s, bounded for messages.
+func firstLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			return redact.Truncate(line, 200)
+		}
+	}
+	return ""
+}
+
+func hostInfo() model.Host {
+	h, _ := os.Hostname()
+	user := os.Getenv("SUDO_USER")
+	if user == "" || user == "root" {
+		if u := os.Getenv("USER"); u != "" {
+			user = u
+		}
+	}
+	if user == "" {
+		user = "unknown"
+	}
+	osName := runtime.GOOS
+	if osName == "darwin" {
+		osName = "macos"
+	}
+	return model.Host{
+		OS:       osName,
+		Version:  osVersion(),
+		Arch:     runtime.GOARCH,
+		Hostname: h,
+		User:     user,
+	}
+}
