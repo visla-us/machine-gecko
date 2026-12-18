@@ -6,9 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
-
-	"gecko/internal/execx"
 )
 
 var remoteDesktopAppKeywords = []string{
@@ -22,7 +19,7 @@ var remoteDesktopAppKeywords = []string{
 // when no session is active; the launchd disabled-overrides list records the
 // user's choice. known=false means the state could not be determined.
 func macRemoteLoginEnabled() (enabled bool, known bool) {
-	out, _, err := execx.Run(3*time.Second, "launchctl", "print-disabled", "system")
+	out, _, err := runCmd("launchctl", "print-disabled", "system")
 	if err != nil {
 		return false, false
 	}

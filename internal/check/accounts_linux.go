@@ -8,7 +8,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"time"
 
 	"gecko/internal/execx"
 	"gecko/internal/model"
@@ -107,9 +106,9 @@ func failedLoginFindings(r *runner) ([]model.Finding, string) {
 	if !execx.Available("lastb") {
 		return nil, ""
 	}
-	out, errOut, err := r.runPriv(4*time.Second, "lastb", "-n", "50")
+	out, errOut, err := r.runPriv("lastb", "-n", "50")
 	if errors.Is(err, errNoPriv) {
-		out, errOut, err = execx.Run(4*time.Second, "lastb", "-n", "50")
+		out, errOut, err = runCmd("lastb", "-n", "50")
 	}
 	if err != nil {
 		lowerErr := strings.ToLower(errOut)
@@ -135,6 +134,7 @@ func failedLoginFindings(r *runner) ([]model.Finding, string) {
 	if len(entries) > 10 {
 		entries = entries[:10]
 	}
+	r.core.Accounts.FailedLoginSamples = append([]string(nil), entries...)
 	return []model.Finding{finding(
 		"accounts_login", "accounts_login.failed_login_history", model.SeverityReview,
 		fmt.Sprintf("失败登录记录：%d 条", total),

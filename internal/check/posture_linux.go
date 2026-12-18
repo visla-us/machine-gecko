@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"strings"
-	"time"
 
 	"gecko/internal/execx"
 	"gecko/internal/model"
@@ -17,7 +16,7 @@ func runPosture(r *runner) checkRun {
 
 	// SELinux
 	if execx.Available("getenforce") {
-		out, ok := cmdText(3*time.Second, "getenforce")
+		out, ok := cmdText("getenforce")
 		switch {
 		case !ok:
 			res.addPosture("selinux", "unknown", firstNonEmpty(out, "getenforce 执行失败"))
@@ -48,7 +47,7 @@ func runPosture(r *runner) checkRun {
 
 	// Firewall (ufw when present). `ufw status` needs root.
 	if execx.Available("ufw") {
-		out, errOut, err := r.runPriv(5*time.Second, "ufw", "status")
+		out, errOut, err := r.runPriv("ufw", "status")
 		switch {
 		case errors.Is(err, errNoPriv):
 			res.addPosture("firewall", "unknown", "查看 ufw 状态需要 root 权限（请在终端运行 sudo \"$(command -v gecko)\" check --json）")

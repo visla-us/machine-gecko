@@ -7,9 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
-	"gecko/internal/execx"
 	"gecko/internal/model"
 )
 
@@ -42,7 +40,7 @@ func parseLastLogins(out string) []string {
 }
 
 func loginHistoryFindings(r *runner) []model.Finding {
-	out, _, err := execx.Run(3*time.Second, "last", "-n", "50")
+	out, _, err := runCmd("last", "-n", "50")
 	if err != nil || strings.TrimSpace(out) == "" {
 		return nil
 	}
@@ -55,6 +53,7 @@ func loginHistoryFindings(r *runner) []model.Finding {
 	if len(remote) > 10 {
 		remote = remote[:10]
 	}
+	r.core.Accounts.RemoteLoginSamples = append([]string(nil), remote...)
 	return []model.Finding{finding(
 		"accounts_login", "accounts_login.remote_login_history", model.SeverityReview,
 		fmt.Sprintf("登录历史中有 %d 条远程登录记录", total),
@@ -99,6 +98,7 @@ func sudoersFindings(r *runner) ([]model.Finding, string, bool, int) {
 				continue
 			}
 			if strings.Contains(strings.ToUpper(s), "NOPASSWD") {
+				r.core.Accounts.SudoersRules = append(r.core.Accounts.SudoersRules, filepath.Base(path)+":"+s)
 				out = append(out, finding(
 					"accounts_login", "accounts_login.sudo_nopasswd", model.SeverityReview,
 					"sudoers 存在 NOPASSWD 规则："+filepath.Base(path),

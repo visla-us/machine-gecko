@@ -24,6 +24,9 @@ type Proc struct {
 	Exe        string
 	Args       string
 	ElapsedSec int64
+	CPUPct     float64
+	CPUTimeSec int64
+	RSSKB      int64
 }
 
 func formatElapsed(sec int64) string {
@@ -46,8 +49,9 @@ func formatElapsed(sec int64) string {
 }
 
 // runProcesses runs the process-level checks: suspicious executable paths,
-// interpreter scripts in suspicious places, and coding agents started with
-// sandbox/approval bypass flags.
+// interpreter scripts in suspicious places, coding agents started with
+// sandbox/approval bypass flags, and builds a deduplicated non-system process
+// inventory for humans and LLMs.
 func runProcesses(r *runner) checkRun {
 	res := checkRun{findings: []model.Finding{}}
 	addProcessCoverageNotes(r, &res)
@@ -56,11 +60,168 @@ func runProcesses(r *runner) checkRun {
 		res.reason = "无法枚举进程: " + r.procErr.Error()
 		return res
 	}
-	runSuspiciousBinaries(r, &res)
-	runInterpreterScripts(r, &res)
-	runAgentFlags(r, &res)
+	flaggedExe := map[string]string{}
+	runSuspiciousBinaries(r, &res, flaggedExe)
+	runInterpreterScripts(r, &res, flaggedExe)
+	runAgentFlags(r, &res, flaggedExe)
+	r.core.Processes = buildProcessInventory(r.procs, r.host.OS, os.Getpid(), flaggedExe, r.procByPID)
+	enrichProcessSignatures(r.core.Processes.Items)
+	for i := range r.core.Processes.Items {
+		it := &r.core.Processes.Items[i]
+		if it.Signature == "invalid" {
+			it.Flagged = true
+			if it.FlagReason == "" {
+				it.FlagReason = "代码签名校验失败 (invalid)"
+			}
+			res.findings = append(res.findings, finding(
+				"processes", "processes.invalid_signature", model.SeverityHigh,
+				fmt.Sprintf("运行中进程代码签名无效：%s (%d 个进程)", it.Name, it.Count),
+				"该进程的可执行文件存在代码签名但校验失败（invalid），可能是二进制被篡改或安装损坏；请立即核查。",
+				map[string]any{
+					"exe":          it.Exe,
+					"pids":         it.PIDs,
+					"parent":       it.Parent,
+					"signature":    it.Signature,
+					"signer":       it.Signer,
+					"team_id":      it.TeamID,
+					"verify_error": it.VerifyError,
+				},
+			))
+		}
+	}
 	r.stats["processes_flagged"] = len(res.findings)
+	r.stats["processes_third_party"] = len(r.core.Processes.Items)
 	return res
+}
+
+// formatParent resolves a human- and LLM-readable parent process descriptor
+// from a PPID and the process snapshot map.
+func formatParent(ppid int, byPID map[int]Proc) string {
+	if ppid <= 0 {
+		return ""
+	}
+	if p, ok := byPID[ppid]; ok && p.Exe != "" {
+		return fmt.Sprintf("%s(%d)", p.Exe, ppid)
+	}
+	if ppid == 1 {
+		return "init/launchd(1)"
+	}
+	return fmt.Sprintf("pid(%d)", ppid)
+}
+
+const maxProcessInventory = 80
+
+// isSystemProcessPath reports whether exe belongs to built-in OS locations
+// that generate noise in the third-party process inventory. Flagged binaries
+// are never skipped regardless of path.
+func isSystemProcessPath(exe, osName string) bool {
+	if exe == "" {
+		return true
+	}
+	if osName == "macos" {
+		for _, prefix := range []string{"/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/"} {
+			if strings.HasPrefix(exe, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	// Linux: fold core OS service daemons; keep /usr/bin, /usr/local, /opt, /home, etc.
+	for _, prefix := range []string{"/usr/libexec/", "/lib/systemd/", "/usr/lib/systemd/", "/sbin/", "/usr/sbin/"} {
+		if strings.HasPrefix(exe, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildProcessInventory aggregates running non-system processes by executable
+// path so both terminal output and an Agent can inspect what is running.
+func buildProcessInventory(procs []Proc, osName string, selfPID int, flaggedExe map[string]string, byPID map[int]Proc) model.CoreProcesses {
+	out := model.CoreProcesses{Total: len(procs)}
+	type agg struct {
+		exe        string
+		parent     string
+		count      int
+		pids       []int
+		cmdline    string
+		maxElapsed int64
+		flagReason string
+	}
+	groups := map[string]*agg{}
+	for _, p := range procs {
+		if p.PID == selfPID || p.PPID == selfPID {
+			continue
+		}
+		exe := strings.TrimSpace(p.Exe)
+		reason := flaggedExe[exe]
+		if reason == "" && (!filepath.IsAbs(exe) || isSystemProcessPath(exe, osName)) {
+			out.SystemSkipped++
+			continue
+		}
+		g := groups[exe]
+		if g == nil {
+			g = &agg{
+				exe:        exe,
+				parent:     formatParent(p.PPID, byPID),
+				cmdline:    processArgs(p),
+				maxElapsed: p.ElapsedSec,
+				flagReason: reason,
+			}
+			groups[exe] = g
+		}
+		g.count++
+		g.pids = append(g.pids, p.PID)
+		if p.ElapsedSec > g.maxElapsed {
+			g.maxElapsed = p.ElapsedSec
+			if par := formatParent(p.PPID, byPID); par != "" {
+				g.parent = par
+			}
+			if cmd := processArgs(p); cmd != "" {
+				g.cmdline = cmd
+			}
+		}
+	}
+
+	items := make([]*agg, 0, len(groups))
+	for _, g := range groups {
+		items = append(items, g)
+	}
+	sort.Slice(items, func(i, j int) bool {
+		fi, fj := items[i].flagReason != "", items[j].flagReason != ""
+		if fi != fj {
+			return fi
+		}
+		if items[i].maxElapsed != items[j].maxElapsed {
+			return items[i].maxElapsed > items[j].maxElapsed
+		}
+		return items[i].exe < items[j].exe
+	})
+
+	if len(items) > maxProcessInventory {
+		out.Truncated = true
+		items = items[:maxProcessInventory]
+	}
+	out.Items = make([]model.ProcessSummary, 0, len(items))
+	for _, g := range items {
+		sort.Ints(g.pids)
+		pids := g.pids
+		if len(pids) > 5 {
+			pids = pids[:5]
+		}
+		out.Items = append(out.Items, model.ProcessSummary{
+			Name:       filepath.Base(g.exe),
+			Exe:        g.exe,
+			Parent:     g.parent,
+			Count:      g.count,
+			PIDs:       pids,
+			CMDLine:    g.cmdline,
+			Uptime:     formatElapsed(g.maxElapsed),
+			Flagged:    g.flagReason != "",
+			FlagReason: g.flagReason,
+		})
+	}
+	return out
 }
 
 func addProcessCoverageNotes(r *runner, res *checkRun) {
@@ -75,7 +236,7 @@ func addProcessCoverageNotes(r *runner, res *checkRun) {
 // runSuspiciousBinaries flags processes whose executable lives in a suspicious
 // place. Processes sharing the same executable are grouped into one finding so
 // a multi-process app (Electron, Chromium helpers) does not flood the report.
-func runSuspiciousBinaries(r *runner, res *checkRun) {
+func runSuspiciousBinaries(r *runner, res *checkRun, flaggedExe map[string]string) {
 	self := os.Getpid()
 
 	type group struct {
@@ -145,6 +306,9 @@ func runSuspiciousBinaries(r *runner, res *checkRun) {
 		if len(g.pids) == 1 {
 			title = fmt.Sprintf("进程从可疑位置运行：%s (pid %d)", label, g.pids[0])
 		}
+		if sev != model.SeverityInfo {
+			flaggedExe[exe] = g.reason
+		}
 		res.findings = append(res.findings, finding(
 			"processes", "processes.suspicious_binary", sev, title, detail, ev,
 		))
@@ -171,7 +335,7 @@ func binarySeverity(reason, signature string) (severity, detail string) {
 // runInterpreterScripts inspects interpreter processes (python, node, shells…)
 // for scripts that live in suspicious directories or have been deleted while
 // still running.
-func runInterpreterScripts(r *runner, res *checkRun) {
+func runInterpreterScripts(r *runner, res *checkRun, flaggedExe map[string]string) {
 	self := os.Getpid()
 	const maxFindings = 20
 	count := 0
@@ -222,6 +386,7 @@ func runInterpreterScripts(r *runner, res *checkRun) {
 		if up := formatElapsed(p.ElapsedSec); up != "" {
 			ev["uptime"] = up
 		}
+		flaggedExe[p.Exe] = "运行可疑脚本: " + reason
 		res.findings = append(res.findings, finding(
 			"processes", "processes.suspicious_script", sev,
 			fmt.Sprintf("进程运行可疑脚本：%s (pid %d)", filepath.Base(script), p.PID),
@@ -252,7 +417,7 @@ func agentDangerFlag(cmdline string) string {
 // runAgentFlags reports coding agents started with flags that bypass their
 // sandbox or approval prompts. This is a risky running exposure, not an
 // intrusion.
-func runAgentFlags(r *runner, res *checkRun) {
+func runAgentFlags(r *runner, res *checkRun, flaggedExe map[string]string) {
 	self := os.Getpid()
 	for _, p := range r.procs {
 		if p.PID == self || p.PPID == self || p.Args == "" {
@@ -276,6 +441,9 @@ func runAgentFlags(r *runner, res *checkRun) {
 		}
 		if up := formatElapsed(p.ElapsedSec); up != "" {
 			ev["uptime"] = up
+		}
+		if p.Exe != "" {
+			flaggedExe[p.Exe] = "免沙箱/审批参数 " + flag
 		}
 		res.findings = append(res.findings, finding(
 			"processes", "processes.agent_unsandboxed", model.SeverityReview,

@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"gecko/internal/execx"
 	"gecko/internal/model"
@@ -43,6 +42,15 @@ func runPeriodic(r *runner, res *checkRun) {
 					if sev == "" {
 						continue
 					}
+					r.addPersistenceItem(model.PersistenceItem{
+						Kind:       "periodic",
+						Name:       e.Name(),
+						Scope:      "system",
+						Path:       path,
+						Schedule:   sub,
+						Flagged:    true,
+						FlagReason: reason,
+					})
 					res.findings = append(res.findings, finding(
 						"persistence", "persistence.suspicious_periodic_script", sev,
 						fmt.Sprintf("可疑的 periodic 脚本：%s 第 %d 行", path, i+1),
@@ -64,6 +72,15 @@ func runPeriodic(r *runner, res *checkRun) {
 				reason = fmt.Sprintf("文件权限 %04o 可被非 root 用户写入", mode)
 			}
 			if reason != "" {
+				r.addPersistenceItem(model.PersistenceItem{
+					Kind:       "periodic",
+					Name:       e.Name(),
+					Scope:      "system",
+					Path:       path,
+					Schedule:   sub,
+					Flagged:    true,
+					FlagReason: reason,
+				})
 				res.findings = append(res.findings, finding(
 					"persistence", "persistence.suspicious_periodic_script", model.SeverityReview,
 					"可疑的 periodic 脚本："+path,
@@ -76,12 +93,23 @@ func runPeriodic(r *runner, res *checkRun) {
 	r.stats["periodic_scanned"] = scanned
 }
 
+// loginwindowDomain is the system-wide preference domain for LoginHook and
+// LogoutHook. The absolute path keeps the result independent of who runs
+// gecko: `defaults read com.apple.loginwindow` without a path reads the
+// current user's domain, which under sudo is root's.
+const loginwindowDomain = "/Library/Preferences/com.apple.loginwindow"
+
 // runLoginHooks reports legacy LoginHook / LogoutHook settings.
 func runLoginHooks(r *runner, res *checkRun) {
 	for _, key := range []string{"LoginHook", "LogoutHook"} {
-		out, _, err := execx.Run(3*time.Second, "defaults", "read", "com.apple.loginwindow", key)
+		out, _, err := runCmd("defaults", "read", loginwindowDomain, key)
 		if err != nil {
-			continue
+			// Fall back to the bare domain for setups that keep the key in a
+			// per-user domain.
+			out, _, err = runCmd("defaults", "read", "com.apple.loginwindow", key)
+			if err != nil {
+				continue
+			}
 		}
 		hook := strings.TrimSpace(out)
 		if hook == "" {
@@ -96,6 +124,14 @@ func runLoginHooks(r *runner, res *checkRun) {
 				reason = "登录钩子脚本"
 			}
 		}
+		r.addPersistenceItem(model.PersistenceItem{
+			Kind:       "login_hook",
+			Name:       key,
+			Scope:      "system",
+			Program:    hook,
+			Flagged:    true,
+			FlagReason: reason,
+		})
 		res.findings = append(res.findings, finding(
 			"persistence", "persistence.suspicious_login_hook", sev,
 			"已配置 "+key+"："+hook,
@@ -173,14 +209,30 @@ func btmURLPath(u string) string {
 // login/background agent and whose URL or executable points to a suspicious
 // location. The full BTM list also includes apps and quicklook plugins, which
 // are ignored here.
+//
+// BTM is a root-tier check. As a normal user `sfltool dumpbtm` can raise a
+// system authorization dialog, and a default run must never interrupt the user
+// or wait for an answer it cannot receive. It therefore runs only when gecko is
+// already root, or through `sudo -n` when --sudo is available; otherwise it is
+// reported as a coverage gap.
 func runBTM(r *runner, res *checkRun) {
 	if !execx.Available("sfltool") {
+		appendNote(&res.note, "sfltool 不可用，未检查后台任务 (BTM)")
 		return
 	}
-	out, _, err := execx.Run(8*time.Second, "sfltool", "dumpbtm")
-	if err != nil || strings.TrimSpace(out) == "" {
-		appendNote(&res.note, "sfltool dumpbtm 不可用，未检查后台任务 (BTM)")
+	if !r.isRoot && !r.priv {
+		appendNote(&res.note, "后台任务 (BTM) 需要 root 权限，未检查")
 		return
+	}
+	out, errOut, err := r.runPriv("sfltool", "dumpbtm")
+	if err != nil && strings.TrimSpace(out) == "" {
+		appendNote(&res.note, "后台任务 (BTM) 未检查: "+cmdFailure(err, errOut))
+		return
+	}
+	if err != nil {
+		// Keep what was captured before the failure: a partial list is still
+		// evidence, and the gap is reported instead of hidden.
+		appendNote(&res.note, "后台任务 (BTM) 结果可能不完整: "+cmdFailure(err, errOut))
 	}
 	items := parseBTM(out)
 	r.stats["btm_items"] = len(items)
@@ -210,9 +262,6 @@ func runBTM(r *runner, res *checkRun) {
 				sus, reason, path = true, r2, it.exe
 			}
 		}
-		if !sus {
-			continue
-		}
 		key := path + "|" + it.name
 		if seen[key] {
 			continue
@@ -221,6 +270,25 @@ func runBTM(r *runner, res *checkRun) {
 		name := it.name
 		if name == "" {
 			name = filepath.Base(path)
+		}
+		// Record non-OS enabled background items in the inventory so humans and
+		// LLMs can inspect all third-party BTM entries, not only rule hits.
+		if sus || !strings.HasPrefix(path, "/System/") {
+			prog := it.exe
+			if prog == "" {
+				prog = path
+			}
+			r.addPersistenceItem(model.PersistenceItem{
+				Kind:       "btm",
+				Name:       name,
+				Path:       path,
+				Program:    prog,
+				Flagged:    sus,
+				FlagReason: reason,
+			})
+		}
+		if !sus {
+			continue
 		}
 		res.findings = append(res.findings, finding(
 			"persistence", "persistence.suspicious_btm_item", model.SeverityHigh,

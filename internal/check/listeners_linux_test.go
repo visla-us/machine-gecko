@@ -22,3 +22,19 @@ func TestParseSSListeners(t *testing.T) {
 		t.Errorf("unexpected third listener: %+v", lis[2])
 	}
 }
+
+func TestParseSSOutbound(t *testing.T) {
+	out := "LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n" +
+		"ESTAB 0 0 192.0.2.10:51234 93.184.216.34:443 users:((\"curl\",pid=456,fd=5))\n" +
+		"ESTAB 0 0 [::1]:50000 [::1]:8080 users:((\"node\",pid=789,fd=9))\n"
+	conns := parseSSOutbound(out)
+	if len(conns) != 2 {
+		t.Fatalf("got %d conns, want 2: %+v", len(conns), conns)
+	}
+	if conns[0].PID != 456 || conns[0].Command != "curl" || conns[0].RemoteHost != "93.184.216.34" {
+		t.Fatalf("conn[0] = %+v", conns[0])
+	}
+	if conns[1].PID != 789 || conns[1].RemoteHost != "::1" {
+		t.Fatalf("conn[1] = %+v", conns[1])
+	}
+}

@@ -5,8 +5,8 @@ package check
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
-	"time"
 
 	"gecko/internal/execx"
 	"gecko/internal/model"
@@ -30,13 +30,13 @@ type systemdHit struct {
 	reason    string
 }
 
-// scanSystemdUnit evaluates the Exec* directives of one service unit file.
-func scanSystemdUnit(r *runner, path string) []systemdHit {
+// scanSystemdUnit evaluates the Exec* directives of one service unit file and
+// returns both the primary Exec command (for inventory) and any offline rule hits.
+func scanSystemdUnit(r *runner, path string) (primaryCmd string, hits []systemdHit) {
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) > 512*1024 {
-		return nil
+		return "", nil
 	}
-	var hits []systemdHit
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
@@ -53,13 +53,16 @@ func scanSystemdUnit(r *runner, path string) []systemdHit {
 		if directive == "" || value == "" {
 			continue
 		}
+		if primaryCmd == "" || directive == "ExecStart" {
+			primaryCmd = value
+		}
 		sev, reason := evaluateCommand(strings.TrimLeft(value, "-@+!:"), r.home)
 		if sev == "" {
 			continue
 		}
 		hits = append(hits, systemdHit{directive: directive, command: value, severity: sev, reason: reason})
 	}
-	return hits
+	return primaryCmd, hits
 }
 
 func emitSystemdFinding(res *checkRun, unitPath string, timerPath string, hits []systemdHit) {
@@ -84,17 +87,20 @@ func emitSystemdFinding(res *checkRun, unitPath string, timerPath string, hits [
 }
 
 func runSystemd(r *runner, res *checkRun) {
-	dirs := []string{
-		filepath.Join(r.home, ".config", "systemd", "user"),
-		"/etc/systemd/system",
+	dirs := []struct {
+		path  string
+		scope string
+	}{
+		{filepath.Join(r.home, ".config", "systemd", "user"), "user"},
+		{"/etc/systemd/system", "system"},
 	}
 	units := 0
 	scanned := map[string]bool{}
-	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
+	for _, d := range dirs {
+		entries, err := os.ReadDir(d.path)
 		if err != nil {
 			if !os.IsNotExist(err) {
-				appendNote(&res.note, "systemd 目录不可读: "+dir)
+				appendNote(&res.note, "systemd 目录不可读: "+d.path)
 			}
 			continue
 		}
@@ -102,10 +108,36 @@ func runSystemd(r *runner, res *checkRun) {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".service") || units >= 300 {
 				continue
 			}
-			path := filepath.Join(dir, e.Name())
+			path := filepath.Join(d.path, e.Name())
 			units++
 			scanned[path] = true
-			emitSystemdFinding(res, path, "", scanSystemdUnit(r, path))
+			cmd, hits := scanSystemdUnit(r, path)
+			scriptPath := resolveCommandScript(cmd, r.home)
+			scriptHits, scriptHigh := inspectScriptFile(scriptPath)
+			reason := ""
+			if len(hits) > 0 {
+				reason = hits[0].reason
+			}
+			if scriptHigh != "" && reason == "" {
+				reason = scriptHigh
+				res.findings = append(res.findings, finding(
+					"persistence", "persistence.suspicious_script_content", model.SeverityHigh,
+					"systemd 服务指向的脚本含高危内容："+e.Name(),
+					"服务单元 "+path+" 执行的脚本 "+scriptPath+" 命中："+scriptHigh+"。",
+					map[string]any{"unit": path, "script": scriptPath, "script_hits": scriptHits, "reason": scriptHigh},
+				))
+			}
+			r.addPersistenceItem(model.PersistenceItem{
+				Kind:       "systemd",
+				Name:       e.Name(),
+				Scope:      d.scope,
+				Path:       path,
+				Program:    cmd,
+				ScriptHits: scriptHits,
+				Flagged:    len(hits) > 0 || scriptHigh != "",
+				FlagReason: reason,
+			})
+			emitSystemdFinding(res, path, "", hits)
 		}
 	}
 	r.stats["systemd_units_scanned"] = units
@@ -113,11 +145,11 @@ func runSystemd(r *runner, res *checkRun) {
 	// systemd timers in the same directories; resolve the triggered unit and
 	// scan its Exec* directives (vendor units live in /lib or /usr/lib).
 	timers := 0
-	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
+	for _, d := range dirs {
+		entries, err := os.ReadDir(d.path)
 		if err != nil {
 			if !os.IsNotExist(err) {
-				appendNote(&res.note, "systemd timer 目录不可读: "+dir)
+				appendNote(&res.note, "systemd timer 目录不可读: "+d.path)
 			}
 			continue
 		}
@@ -125,7 +157,7 @@ func runSystemd(r *runner, res *checkRun) {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".timer") || timers >= 200 {
 				continue
 			}
-			timerPath := filepath.Join(dir, e.Name())
+			timerPath := filepath.Join(d.path, e.Name())
 			data, err := os.ReadFile(timerPath)
 			if err != nil {
 				continue
@@ -141,12 +173,33 @@ func runSystemd(r *runner, res *checkRun) {
 					break
 				}
 			}
-			unitPath := findSystemdUnit(dir, unitName)
+			unitPath := findSystemdUnit(d.path, unitName)
 			if unitPath == "" || scanned[unitPath] {
+				r.addPersistenceItem(model.PersistenceItem{
+					Kind:    "systemd_timer",
+					Name:    e.Name(),
+					Scope:   d.scope,
+					Path:    timerPath,
+					Program: unitName,
+				})
 				continue
 			}
 			scanned[unitPath] = true
-			emitSystemdFinding(res, unitPath, timerPath, scanSystemdUnit(r, unitPath))
+			cmd, hits := scanSystemdUnit(r, unitPath)
+			reason := ""
+			if len(hits) > 0 {
+				reason = hits[0].reason
+			}
+			r.addPersistenceItem(model.PersistenceItem{
+				Kind:       "systemd_timer",
+				Name:       e.Name(),
+				Scope:      d.scope,
+				Path:       timerPath,
+				Program:    cmd,
+				Flagged:    len(hits) > 0,
+				FlagReason: reason,
+			})
+			emitSystemdFinding(res, unitPath, timerPath, hits)
 		}
 	}
 	r.stats["systemd_timers_scanned"] = timers
@@ -168,16 +221,19 @@ func findSystemdUnit(dir, name string) string {
 
 // runXDGAutostart scans .desktop entries in XDG autostart directories.
 func runXDGAutostart(r *runner, res *checkRun) {
-	dirs := []string{
-		filepath.Join(r.home, ".config", "autostart"),
-		"/etc/xdg/autostart",
+	dirs := []struct {
+		path  string
+		scope string
+	}{
+		{filepath.Join(r.home, ".config", "autostart"), "user"},
+		{"/etc/xdg/autostart", "system"},
 	}
 	scanned := 0
-	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
+	for _, d := range dirs {
+		entries, err := os.ReadDir(d.path)
 		if err != nil {
 			if !os.IsNotExist(err) {
-				appendNote(&res.note, "XDG autostart 目录不可读: "+dir)
+				appendNote(&res.note, "XDG autostart 目录不可读: "+d.path)
 			}
 			continue
 		}
@@ -185,7 +241,7 @@ func runXDGAutostart(r *runner, res *checkRun) {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".desktop") || scanned >= 300 {
 				continue
 			}
-			path := filepath.Join(dir, e.Name())
+			path := filepath.Join(d.path, e.Name())
 			data, err := os.ReadFile(path)
 			if err != nil || len(data) > 256*1024 {
 				continue
@@ -196,6 +252,22 @@ func runXDGAutostart(r *runner, res *checkRun) {
 				continue
 			}
 			sev, reason := evaluateCommand(strings.TrimLeft(desktopExec, "-@+!:"), r.home)
+			scriptPath := resolveCommandScript(desktopExec, r.home)
+			scriptHits, scriptHigh := inspectScriptFile(scriptPath)
+			if scriptHigh != "" && sev != model.SeverityHigh {
+				sev = model.SeverityHigh
+				reason = scriptHigh
+			}
+			r.addPersistenceItem(model.PersistenceItem{
+				Kind:       "xdg_autostart",
+				Name:       e.Name(),
+				Scope:      d.scope,
+				Path:       path,
+				Program:    desktopExec,
+				ScriptHits: scriptHits,
+				Flagged:    sev != "",
+				FlagReason: reason,
+			})
 			if sev == "" {
 				continue
 			}
@@ -215,7 +287,7 @@ func runAtJobs(r *runner, res *checkRun) {
 	if !execx.Available("atq") || !execx.Available("at") {
 		return
 	}
-	out, _, err := execx.Run(3*time.Second, "atq")
+	out, _, err := runCmd("atq")
 	if err != nil || strings.TrimSpace(out) == "" {
 		return
 	}
@@ -230,19 +302,32 @@ func runAtJobs(r *runner, res *checkRun) {
 			continue
 		}
 		jobID := fields[0]
-		script, _, err := execx.Run(3*time.Second, "at", "-c", jobID)
+		script, _, err := runCmd("at", "-c", jobID)
 		if err != nil || script == "" {
 			continue
 		}
+		firstCmd := ""
+		flagged := false
 		for _, sline := range strings.Split(script, "\n") {
 			s := strings.TrimSpace(sline)
 			if s == "" || strings.HasPrefix(s, "#") || strings.HasPrefix(s, "export ") {
 				continue
 			}
+			if firstCmd == "" {
+				firstCmd = s
+			}
 			sev, reason := evaluateCommand(s, r.home)
 			if sev == "" {
 				continue
 			}
+			flagged = true
+			r.addPersistenceItem(model.PersistenceItem{
+				Kind:       "at",
+				Name:       "at-" + jobID,
+				Program:    s,
+				Flagged:    true,
+				FlagReason: reason,
+			})
 			res.findings = append(res.findings, finding(
 				"persistence", "persistence.suspicious_at_job", sev,
 				"可疑的 at 定时任务："+jobID,
@@ -251,5 +336,29 @@ func runAtJobs(r *runner, res *checkRun) {
 			))
 			break
 		}
+		if !flagged && firstCmd != "" {
+			r.addPersistenceItem(model.PersistenceItem{
+				Kind:    "at",
+				Name:    "at-" + jobID,
+				Program: firstCmd,
+			})
+		}
 	}
+}
+
+// userCrontabFiles lists per-user crontab files (Debian and RHEL layouts).
+// Only root can read them.
+func userCrontabFiles() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, pattern := range []string{"/var/spool/cron/crontabs/*", "/var/spool/cron/*"} {
+		for _, path := range globFiles(pattern) {
+			if !seen[path] {
+				seen[path] = true
+				out = append(out, path)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }

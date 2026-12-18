@@ -161,11 +161,24 @@ func baselineExistsOrLocked(path string) bool {
 	return err == nil || os.IsPermission(err)
 }
 
-// SaveBaselineFile writes a baseline snapshot to path (default path when
-// empty) and returns the number of hashed files, unreadable count and where
-// it was written.
-func SaveBaselineFile(version string, useSudo bool, path string) (saved int, unreadable int, outPath string, note string, err error) {
-	r := newRunner(version, useSudo)
+// BaselineOptions configures `gecko baseline save`.
+type BaselineOptions struct {
+	Version string
+	UseSudo bool
+	Path    string
+	// Timeout bounds every external command. Zero means no bound.
+	Timeout time.Duration
+	// OnSlow is called while a command keeps running. It never interrupts it.
+	OnSlow func(name string, elapsed time.Duration)
+}
+
+// SaveBaselineFile writes a baseline snapshot to o.Path (default path when
+// empty) and returns the number of hashed files, the unreadable count and
+// where it was written.
+func SaveBaselineFile(o BaselineOptions) (saved int, unreadable int, outPath string, err error) {
+	configureExec(o.Timeout, o.OnSlow)
+	r := newRunner(o.Version, o.UseSudo)
+	path := o.Path
 	if path == "" {
 		path = DefaultBaselinePath()
 	}
@@ -182,13 +195,13 @@ func SaveBaselineFile(version string, useSudo bool, path string) (saved int, unr
 	}
 	data, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
-		return 0, 0, path, "", err
+		return 0, 0, path, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return 0, 0, path, "", err
+		return 0, 0, path, err
 	}
 	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
-		return 0, 0, path, "", err
+		return 0, 0, path, err
 	}
 	_ = os.Chmod(path, 0o600)
 	if uid, gid, ok := sudoOwnerIDs(); ok {
@@ -198,7 +211,7 @@ func SaveBaselineFile(version string, useSudo bool, path string) (saved int, unr
 		_ = os.Chown(filepath.Dir(path), uid, gid)
 		_ = os.Chown(path, uid, gid)
 	}
-	return len(files), len(unreadableList), path, r.privNote, nil
+	return len(files), len(unreadableList), path, nil
 }
 
 func shortHash(h string) string {
@@ -264,8 +277,12 @@ func baselineDiff(r *runner, path string, explicit bool) (findings []model.Findi
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
+	var unreadableNow []string
 	for _, p := range paths {
 		if unreadable[p] {
+			// Silently skipping these would claim a comparison that never
+			// happened; report them as a coverage gap instead.
+			unreadableNow = append(unreadableNow, p)
 			continue
 		}
 		old := b.Files[p]
@@ -323,6 +340,10 @@ func baselineDiff(r *runner, path string, explicit bool) (findings []model.Findi
 			"该路径在保存基线时不存在，现在出现了。确认这是你或已知软件新增的。",
 			map[string]any{"path": p, "current_sha256": shortHash(cur[p].SHA256), "current_mode": cur[p].Mode},
 		))
+	}
+	if len(unreadableNow) > 0 {
+		appendNote(&note, fmt.Sprintf("%d 个基线文件当前不可读，未参与对比（需要 root 权限）: %s",
+			len(unreadableNow), strings.Join(unreadableNow, ", ")))
 	}
 	return findings, note, len(b.Files)
 }

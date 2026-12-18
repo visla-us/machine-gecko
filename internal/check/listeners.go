@@ -262,6 +262,7 @@ func runListeners(r *runner) checkRun {
 
 		sev := model.SeverityInfo
 		kind := "listeners.exposed"
+		tag := ""
 		title := fmt.Sprintf("非回环监听：%s (pid %d %s)", l.Addr, l.PID, procName)
 		detail := "该端口监听在非回环地址上，局域网内其他设备可以访问。确认它是你预期的开发服务或系统功能。"
 		exeSus, exeWhy := false, ""
@@ -273,37 +274,47 @@ func runListeners(r *runner) checkRun {
 		case l.PID == 0 || exe == "":
 			sev = model.SeverityReview
 			kind = "listeners.exposed_unknown_owner"
+			tag = "未知进程"
 			detail = "该端口监听在非回环地址上，但无法确定所属进程（权限不足或进程已退出）。请确认它是什么。"
 		case exeSus:
 			sev = model.SeverityHigh
 			kind = "listeners.exposed_untrusted"
+			tag = "可疑路径(" + exeWhy + ")"
 			detail = "该端口监听在非回环地址上，且所属进程来自可疑位置（" + exeWhy + "）。请立即确认。"
 			applySignature(ev, exe)
 		case isStaleBind(l.Host, localIPs):
 			sev = model.SeverityReview
 			kind = "listeners.exposed_stale_bind"
+			tag = "失效绑定"
 			ev["stale_bind"] = true
 			detail = "该端口绑定到一个当前不属于本机的 IP 地址，可能是网络变化后遗留的监听；确认它是否仍有必要。"
 		default:
 			if dir, ok := fileServerDir(proc.Args, cwd, r.home); ok {
 				sev = model.SeverityReview
 				kind = "listeners.exposed_file_server"
+				tag = "文件服务"
 				title = fmt.Sprintf("非回环文件服务：%s (pid %d %s)", l.Addr, l.PID, procName)
 				detail = "该进程是文件/静态目录服务，监听在非回环地址，局域网内其他设备可以浏览其中的文件。确认这是你有意共享的目录。"
 				if dir != "" {
 					ev["served_dir"] = dir
 					if sensitiveServeDir(dir, r.home) {
 						sev = model.SeverityHigh
+						tag = "文件服务(敏感目录)"
 						detail = "该进程是文件/静态目录服务，监听在非回环地址，且服务目录 " + dir + " 位于敏感位置（临时目录、废纸篓、主目录或下载目录），局域网内其他设备无需认证即可浏览和下载其中的文件。建议立刻停止该进程，或改为只监听 127.0.0.1。"
 					}
 				}
 			}
 		}
+		parent := formatParent(proc.PPID, r.procByPID)
+		if parent != "" {
+			ev["parent"] = parent
+		}
 		res.findings = append(res.findings, finding("listeners", kind, sev, title, detail, ev))
 		item := model.CoreListenerItem{
 			Addr: l.Addr, Port: l.Port, PID: l.PID, Process: procName, Exe: exe,
+			Parent:  parent,
 			CMDLine: proc.Args, Cwd: cwd, Uptime: formatElapsed(proc.ElapsedSec),
-			Severity: sev, Kind: kind,
+			Tag: tag, Severity: sev, Kind: kind,
 		}
 		if dir, ok := ev["served_dir"].(string); ok {
 			item.ServedDir = dir
@@ -317,5 +328,211 @@ func runListeners(r *runner) checkRun {
 	r.core.Listeners.Total = len(lis)
 	r.core.Listeners.Loopback = loopback
 	r.core.Listeners.NonLoopback = len(exposed)
+	runOutbound(r, &res)
 	return res
+}
+
+type outboundConn struct {
+	PID        int
+	Command    string
+	Local      string
+	Remote     string
+	RemoteHost string
+}
+
+// parseLsofOutbound parses `lsof -Fpcn` output for ESTABLISHED TCP sockets.
+func parseLsofOutbound(out string) []outboundConn {
+	var conns []outboundConn
+	pid, cmd := 0, ""
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		switch line[0] {
+		case 'p':
+			pid, _ = strconv.Atoi(line[1:])
+			cmd = ""
+		case 'c':
+			cmd = line[1:]
+		case 'n':
+			name := line[1:]
+			parts := strings.SplitN(name, "->", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			rHost, _, ok := splitListenAddr(parts[1])
+			if !ok {
+				continue
+			}
+			conns = append(conns, outboundConn{
+				PID:        pid,
+				Command:    cmd,
+				Local:      parts[0],
+				Remote:     parts[1],
+				RemoteHost: rHost,
+			})
+		}
+	}
+	return conns
+}
+
+func isInteractiveShellBin(name string) bool {
+	switch strings.ToLower(filepath.Base(name)) {
+	case "sh", "bash", "zsh", "dash", "ksh", "fish":
+		return true
+	}
+	return false
+}
+
+const (
+	maxOutboundGroups  = 40
+	maxOutboundRemotes = 8
+)
+
+// runOutbound collects active non-loopback established TCP connections grouped
+// by process and raises objective signals for untrusted binaries or shells
+// holding direct external connections.
+func runOutbound(r *runner, res *checkRun) {
+	conns, note := platformOutbound()
+	if note != "" {
+		appendNote(&res.note, note)
+		return
+	}
+
+	type agg struct {
+		pid     int
+		proc    string
+		exe     string
+		parent  string
+		uptime  string
+		count   int
+		remotes map[string]bool
+	}
+	groups := map[string]*agg{}
+	loopback := 0
+	nonLoopback := 0
+	for _, c := range conns {
+		if isLoopbackHost(c.RemoteHost) {
+			loopback++
+			continue
+		}
+		nonLoopback++
+		proc := r.procByPID[c.PID]
+		exe := proc.Exe
+		if exe == "" {
+			exe = r.procExe[c.PID]
+		}
+		name := c.Command
+		if name == "" && exe != "" {
+			name = filepath.Base(exe)
+		}
+		key := strconv.Itoa(c.PID)
+		if c.PID == 0 {
+			key = "0:" + name
+		}
+		g := groups[key]
+		if g == nil {
+			g = &agg{
+				pid:     c.PID,
+				proc:    name,
+				exe:     exe,
+				parent:  formatParent(proc.PPID, r.procByPID),
+				uptime:  formatElapsed(proc.ElapsedSec),
+				remotes: map[string]bool{},
+			}
+			groups[key] = g
+		}
+		g.count++
+		g.remotes[c.Remote] = true
+	}
+
+	var items []model.OutboundGroup
+	for _, g := range groups {
+		remotes := make([]string, 0, len(g.remotes))
+		for rem := range g.remotes {
+			remotes = append(remotes, rem)
+		}
+		sort.Strings(remotes)
+		if len(remotes) > maxOutboundRemotes {
+			remotes = append(remotes[:maxOutboundRemotes], "…")
+		}
+
+		flagged := false
+		flagReason := ""
+		if filepath.IsAbs(g.exe) {
+			if sus, why := suspiciousPath(g.exe, r.home); sus && why != "Go 构建产物" {
+				flagged = true
+				flagReason = "可疑路径(" + why + ")"
+				ev := map[string]any{
+					"pid":     g.pid,
+					"process": g.proc,
+					"exe":     g.exe,
+					"count":   g.count,
+					"remotes": remotes,
+					"reason":  why,
+				}
+				applySignature(ev, g.exe)
+				res.findings = append(res.findings, finding(
+					"listeners", "listeners.outbound_untrusted", model.SeverityHigh,
+					fmt.Sprintf("可疑路径进程建立对外连接：%s (pid %d)", g.proc, g.pid),
+					"位于可疑位置（"+why+"）的进程正在与外部地址保持 TCP 连接；请立即核查。", ev,
+				))
+			}
+		}
+		if !flagged && (isInteractiveShellBin(g.exe) || isInteractiveShellBin(g.proc)) {
+			flagged = true
+			flagReason = "shell 直接建立外连"
+			res.findings = append(res.findings, finding(
+				"listeners", "listeners.outbound_shell", model.SeverityHigh,
+				fmt.Sprintf("Shell 进程直接建立对外连接：%s (pid %d)", g.proc, g.pid),
+				"交互式 shell 进程直接持有非回环 TCP 连接（常见于反弹 shell 或网络重定向）；请立即核查。",
+				map[string]any{
+					"pid":     g.pid,
+					"process": g.proc,
+					"exe":     g.exe,
+					"count":   g.count,
+					"remotes": remotes,
+				},
+			))
+		}
+
+		items = append(items, model.OutboundGroup{
+			PID:        g.pid,
+			Process:    g.proc,
+			Exe:        g.exe,
+			Parent:     g.parent,
+			Count:      g.count,
+			Remotes:    remotes,
+			Uptime:     g.uptime,
+			Flagged:    flagged,
+			FlagReason: flagReason,
+		})
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Flagged != items[j].Flagged {
+			return items[i].Flagged
+		}
+		if items[i].Count != items[j].Count {
+			return items[i].Count > items[j].Count
+		}
+		if items[i].Process != items[j].Process {
+			return items[i].Process < items[j].Process
+		}
+		return items[i].PID < items[j].PID
+	})
+	truncated := false
+	if len(items) > maxOutboundGroups {
+		truncated = true
+		items = items[:maxOutboundGroups]
+	}
+
+	r.core.Outbound = model.CoreOutbound{
+		Total:     nonLoopback,
+		Loopback:  loopback,
+		Items:     items,
+		Truncated: truncated,
+	}
+	r.stats["outbound_non_loopback"] = nonLoopback
+	r.stats["outbound_loopback"] = loopback
 }

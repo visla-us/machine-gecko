@@ -2,25 +2,9 @@ package check
 
 import (
 	"strings"
-	"time"
 
-	"gecko/internal/execx"
 	"gecko/internal/model"
 )
-
-// cmdText runs a command and returns trimmed stdout (falling back to stderr)
-// and whether it succeeded.
-func cmdText(timeout time.Duration, name string, args ...string) (string, bool) {
-	out, errOut, err := execx.Run(timeout, name, args...)
-	t := strings.TrimSpace(out)
-	if t == "" {
-		t = strings.TrimSpace(errOut)
-	}
-	if err != nil {
-		return t, false
-	}
-	return t, true
-}
 
 func firstNonEmpty(a, b string) string {
 	if strings.TrimSpace(a) != "" {

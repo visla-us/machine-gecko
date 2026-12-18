@@ -41,6 +41,13 @@ func loadProcesses() processLoadResult {
 				if len(fields) > 1 {
 					p.PPID, _ = strconv.Atoi(fields[1])
 				}
+				if len(fields) > 12 {
+					utime, _ := strconv.ParseInt(fields[11], 10, 64)
+					stime, _ := strconv.ParseInt(fields[12], 10, 64)
+					if total := (utime + stime) / 100; total > 0 {
+						p.CPUTimeSec = total
+					}
+				}
 				if len(fields) > 19 && uptime > 0 {
 					if ticks, err := strconv.ParseInt(fields[19], 10, 64); err == nil {
 						sec := int64(uptime) - ticks/100
@@ -53,12 +60,17 @@ func loadProcesses() processLoadResult {
 		}
 		if data, err := os.ReadFile(filepath.Join("/proc", e.Name(), "status")); err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
-				if strings.HasPrefix(line, "Uid:") {
+				switch {
+				case strings.HasPrefix(line, "Uid:"):
 					fields := strings.Fields(line)
 					if len(fields) > 1 {
 						p.UID, _ = strconv.Atoi(fields[1])
 					}
-					break
+				case strings.HasPrefix(line, "VmRSS:"):
+					fields := strings.Fields(line)
+					if len(fields) > 1 {
+						p.RSSKB, _ = strconv.ParseInt(fields[1], 10, 64)
+					}
 				}
 			}
 		}

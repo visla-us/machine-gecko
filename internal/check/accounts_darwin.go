@@ -7,9 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
-	"gecko/internal/execx"
 	"gecko/internal/model"
 )
 
@@ -17,7 +15,7 @@ func runAccounts(r *runner) checkRun {
 	res := checkRun{findings: []model.Finding{}}
 
 	// Local users via dscl.
-	out, _, err := execx.Run(4*time.Second, "dscl", ".", "-list", "/Users", "UniqueID")
+	out, _, err := runCmd("dscl", ".", "-list", "/Users", "UniqueID")
 	if err != nil {
 		appendNote(&res.note, "dscl 不可用，无法枚举本地用户")
 	} else {
@@ -57,7 +55,7 @@ func runAccounts(r *runner) checkRun {
 	}
 
 	// Admin group membership.
-	if out, _, err := execx.Run(3*time.Second, "dscl", ".", "-read", "/Groups/admin", "GroupMembership"); err == nil {
+	if out, _, err := runCmd("dscl", ".", "-read", "/Groups/admin", "GroupMembership"); err == nil {
 		line := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(out), "GroupMembership:"))
 		if members := strings.Fields(line); len(members) > 0 {
 			sort.Strings(members)
@@ -72,7 +70,7 @@ func runAccounts(r *runner) checkRun {
 	}
 
 	// Guest account and automatic login.
-	if out, _, err := execx.Run(3*time.Second, "defaults", "read", "/Library/Preferences/com.apple.loginwindow", "GuestEnabled"); err == nil {
+	if out, _, err := runCmd("defaults", "read", "/Library/Preferences/com.apple.loginwindow", "GuestEnabled"); err == nil {
 		enabled := strings.TrimSpace(out) == "1"
 		r.core.Accounts.GuestEnabled = &enabled
 		if enabled {
@@ -84,7 +82,7 @@ func runAccounts(r *runner) checkRun {
 			))
 		}
 	}
-	if out, _, err := execx.Run(3*time.Second, "defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"); err == nil {
+	if out, _, err := runCmd("defaults", "read", "/Library/Preferences/com.apple.loginwindow", "autoLoginUser"); err == nil {
 		if user := strings.TrimSpace(out); user != "" {
 			r.core.Accounts.AutoLoginUser = user
 			res.findings = append(res.findings, finding(

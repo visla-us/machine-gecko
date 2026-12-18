@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"gecko/internal/model"
 )
@@ -44,6 +43,58 @@ func remoteToolLabel(name string) string {
 		}
 	}
 	return ""
+}
+
+// parseSSHConfigCommands extracts ProxyCommand and LocalCommand directives from
+// an OpenSSH client config file along with their enclosing Host pattern.
+func parseSSHConfigCommands(data string) []string {
+	var out []string
+	host := "*"
+	for _, line := range strings.Split(data, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		fields := strings.Fields(s)
+		if len(fields) < 2 {
+			continue
+		}
+		key := strings.ToLower(fields[0])
+		val := strings.TrimSpace(s[len(fields[0]):])
+		val = strings.TrimLeft(val, " \t=")
+		switch key {
+		case "host":
+			host = val
+		case "proxycommand", "localcommand":
+			if strings.EqualFold(val, "none") {
+				continue
+			}
+			out = append(out, fmt.Sprintf("Host %s: %s %s", host, fields[0], val))
+		}
+	}
+	return out
+}
+
+func sshProxyCommandFindings(r *runner) []model.Finding {
+	path := filepath.Join(r.home, ".ssh", "config")
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) > 256*1024 {
+		return nil
+	}
+	cmds := parseSSHConfigCommands(string(data))
+	if len(cmds) == 0 {
+		return nil
+	}
+	if len(cmds) > 20 {
+		cmds = append(cmds[:20], "…")
+	}
+	r.core.Remote.SSHProxyCommands = append([]string(nil), cmds...)
+	return []model.Finding{finding(
+		"remote_access", "remote_access.ssh_proxy_command", model.SeverityReview,
+		fmt.Sprintf("~/.ssh/config 包含 ProxyCommand/LocalCommand（%d 条）", len(cmds)),
+		"SSH 客户端配置了 ProxyCommand 或 LocalCommand，每次连接对应主机都会在本机执行指定命令；确认这些配置都是你预期的跳板或隧道。",
+		map[string]any{"file": path, "commands": cmds},
+	)}
 }
 
 // sshPermissionFindings flags ~/.ssh files that are readable or writable by
@@ -111,7 +162,7 @@ func sshdConfigFiles() []string {
 // parsing sshd_config plus sshd_config.d drop-ins.
 func sshdEffectiveConfig(r *runner) (map[string]string, bool) {
 	for _, bin := range []string{"/usr/sbin/sshd", "sshd"} {
-		out, _, err := r.runPriv(4*time.Second, bin, "-T")
+		out, _, err := r.runPriv(bin, "-T")
 		if err != nil || strings.TrimSpace(out) == "" {
 			continue
 		}
@@ -163,6 +214,11 @@ func sshdConfigFindings(r *runner, addrs []string) []model.Finding {
 	rootLogin := get("permitrootlogin", "prohibit-password")
 	passAuth := get("passwordauthentication", "yes")
 	emptyPass := get("permitemptypasswords", "no")
+	r.core.Remote.SSHDConfig = map[string]string{
+		"permitrootlogin":        rootLogin,
+		"passwordauthentication": passAuth,
+		"permitemptypasswords":   emptyPass,
+	}
 	ev := map[string]any{
 		"addrs":                  addrs,
 		"permitrootlogin":        rootLogin,
@@ -310,6 +366,7 @@ func runRemoteAccess(r *runner) checkRun {
 		ok := len(permFindings) == 0
 		r.core.Remote.SSHPermissionsOK = &ok
 	}
+	res.findings = append(res.findings, sshProxyCommandFindings(r)...)
 	r.stats["remote_access_checked"] = 1
 	return res
 }

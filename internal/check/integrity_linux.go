@@ -4,8 +4,9 @@ package check
 
 import (
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
-	"time"
 
 	"gecko/internal/execx"
 	"gecko/internal/model"
@@ -33,8 +34,71 @@ func integrityPlatformFindings(r *runner, res *checkRun) []model.Finding {
 		}
 	}
 
+	out = append(out, emitProxyAndCAFindings(r, linuxProxies(), linuxCustomCAs())...)
 	out = append(out, packageVerifyFindings(r, res)...)
 	return out
+}
+
+func linuxProxies() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(k, v string) {
+		v = strings.TrimSpace(strings.Trim(v, `"'`))
+		if v == "" {
+			return
+		}
+		entry := strings.ToLower(k) + "=" + v
+		if !seen[entry] {
+			seen[entry] = true
+			out = append(out, entry)
+		}
+	}
+	for _, k := range []string{"http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} {
+		if v := os.Getenv(k); v != "" {
+			add(k, v)
+		}
+	}
+	if data, err := os.ReadFile("/etc/environment"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			s := strings.TrimSpace(line)
+			if s == "" || strings.HasPrefix(s, "#") {
+				continue
+			}
+			idx := strings.Index(s, "=")
+			if idx <= 0 {
+				continue
+			}
+			k := strings.TrimSpace(strings.TrimPrefix(s[:idx], "export "))
+			switch strings.ToLower(k) {
+			case "http_proxy", "https_proxy", "all_proxy":
+				add(k, s[idx+1:])
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func linuxCustomCAs() []string {
+	var cas []string
+	for _, dir := range []string{"/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source/anchors"} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			lower := strings.ToLower(name)
+			if strings.HasSuffix(lower, ".crt") || strings.HasSuffix(lower, ".pem") {
+				cas = append(cas, filepath.Join(dir, name))
+			}
+		}
+	}
+	sort.Strings(cas)
+	return cas
 }
 
 // packageVerifyFindings verifies installed package files against the package
@@ -43,14 +107,13 @@ func integrityPlatformFindings(r *runner, res *checkRun) []model.Finding {
 func packageVerifyFindings(r *runner, res *checkRun) []model.Finding {
 	if execx.Available("dpkg") {
 		if _, err := os.Stat("/var/lib/dpkg/status"); err == nil {
-			stdout, stderr, err := execx.Run(20*time.Second, "dpkg", "-V")
+			stdout, stderr, err := runCmd("dpkg", "-V")
 			if err != nil && strings.TrimSpace(stdout) == "" {
-				msg := firstLine(stderr)
-				if msg == "" {
-					msg = firstLine(err.Error())
-				}
-				appendNote(&res.note, "dpkg -V 未完成: "+msg)
+				appendNote(&res.note, "dpkg -V 未完成: "+cmdFailure(err, stderr))
 				return nil
+			}
+			if err != nil {
+				appendNote(&res.note, "dpkg -V 结果可能不完整: "+cmdFailure(err, stderr))
 			}
 			return parseDpkgVerify(stdout, r.stats)
 		}
@@ -66,14 +129,13 @@ func packageVerifyFindings(r *runner, res *checkRun) []model.Finding {
 		if hasDB {
 			// --nofiles would disable verification of every package-file
 			// attribute. --noscripts avoids running package verify scripts.
-			stdout, stderr, err := execx.Run(20*time.Second, "rpm", "-Va", "--nodigest", "--noscripts")
+			stdout, stderr, err := runCmd("rpm", "-Va", "--nodigest", "--noscripts")
 			if err != nil && strings.TrimSpace(stdout) == "" {
-				msg := firstLine(stderr)
-				if msg == "" {
-					msg = firstLine(err.Error())
-				}
-				appendNote(&res.note, "rpm -Va 未完成: "+msg)
+				appendNote(&res.note, "rpm -Va 未完成: "+cmdFailure(err, stderr))
 				return nil
+			}
+			if err != nil {
+				appendNote(&res.note, "rpm -Va 结果可能不完整: "+cmdFailure(err, stderr))
 			}
 			return parseRpmVerify(stdout, r.stats)
 		}

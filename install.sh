@@ -12,9 +12,9 @@
 #   GECKO_BIN_DIR       二进制目录（默认 $HOME/.local/bin）
 #   KABI_BIN_DIR        兼容旧约定，作为 GECKO_BIN_DIR 的候选
 #   GECKO_SKILLS_DIR    agent skills 目录（默认 $HOME/.agents/skills）
-#   GECKO_VERSION       remote 模式的版本（默认 0.1.1）
+#   GECKO_VERSION       remote 模式的版本（默认 0.2.0）
 #   GECKO_RELEASE_BASE  release 资源目录（覆盖内置默认值），例如
-#                       https://host/org/machine-gecko/releases/download/v0.1.1
+#                       https://host/org/machine-gecko/releases/download/v0.2.0
 #
 # 用法：
 #   install.sh [--uninstall]
@@ -27,7 +27,7 @@ set -euo pipefail
 
 name="gecko"
 skill_name="machine-gecko"
-default_version="0.1.1"
+default_version="0.2.0"
 # 维护者：发布前把这里设为 release 下载前缀，例如
 #   https://github.com/<org>/machine-gecko/releases/download
 #（也可在安装时用 GECKO_RELEASE_BASE 覆盖；脚本会自动补上 /v<version>）

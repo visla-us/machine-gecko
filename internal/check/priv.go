@@ -3,29 +3,27 @@ package check
 import (
 	"errors"
 	"os"
-	"time"
-
-	"gecko/internal/execx"
 )
 
 var errNoPriv = errors.New("no privilege")
 
 // runPriv runs a command directly when already root, or through `sudo -n`
-// when --sudo was requested and credentials are cached.
-func (r *runner) runPriv(timeout time.Duration, name string, args ...string) (string, string, error) {
+// when --sudo was requested and credentials are cached. `sudo -n` never
+// prompts, so no command gecko runs can wait for a password.
+func (r *runner) runPriv(name string, args ...string) (string, string, error) {
 	if r.isRoot {
-		return execx.Run(timeout, name, args...)
+		return runCmd(name, args...)
 	}
 	if !r.priv {
 		return "", "", errNoPriv
 	}
 	sudoArgs := append([]string{"-n", name}, args...)
-	return execx.Run(timeout, "sudo", sudoArgs...)
+	return runCmd("sudo", sudoArgs...)
 }
 
 // readFilePriv reads a file directly, falling back to `sudo cat` when it is
 // only readable with elevation. ok=false with a non-empty note means the file
-// could not be read and the reason should be surfaced to the user.
+// could not be read and the reason must be surfaced as a coverage gap.
 func (r *runner) readFilePriv(path string, limit int) (data []byte, ok bool, note string) {
 	b, err := os.ReadFile(path)
 	if err == nil {
@@ -38,15 +36,11 @@ func (r *runner) readFilePriv(path string, limit int) (data []byte, ok bool, not
 		return nil, false, ""
 	}
 	if !r.priv {
-		return nil, false, "需要 sudo 权限读取 " + path + "（请在终端运行 sudo \"$(command -v gecko)\" check --json 获取提权后的结果）"
+		return nil, false, "需要 root 权限读取 " + path
 	}
-	out, errOut, runErr := r.runPriv(3*time.Second, "cat", path)
+	out, errOut, runErr := r.runPriv("cat", path)
 	if runErr != nil {
-		msg := firstLine(errOut)
-		if msg == "" {
-			msg = firstLine(runErr.Error())
-		}
-		return nil, false, "sudo 读取 " + path + " 失败: " + msg
+		return nil, false, "读取 " + path + " 失败: " + cmdFailure(runErr, errOut)
 	}
 	b = []byte(out)
 	if limit > 0 && len(b) > limit {

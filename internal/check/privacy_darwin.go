@@ -8,9 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
-	"gecko/internal/execx"
 	"gecko/internal/model"
 )
 
@@ -60,7 +58,7 @@ func runPrivacy(r *runner) checkRun {
 	if _, err := os.Stat(db); err != nil {
 		return skipped("TCC 数据库不存在，无法检查隐私授权: " + firstLine(err.Error()))
 	}
-	out, errOut, err := execx.Run(5*time.Second, "sqlite3", "-readonly", db,
+	out, errOut, err := runCmd("sqlite3", "-readonly", db,
 		"SELECT service, client, auth_value FROM access WHERE auth_value = 2 ORDER BY service, client;")
 	if err != nil {
 		msg := firstLine(errOut)
@@ -71,6 +69,7 @@ func runPrivacy(r *runner) checkRun {
 	}
 
 	grants := parseTCC(out)
+	r.core.Privacy.Checked = true
 	res := checkRun{findings: []model.Finding{}}
 	for _, svc := range tccServices {
 		clients := grants[svc.id]
@@ -82,6 +81,12 @@ func runPrivacy(r *runner) checkRun {
 		if len(clients) > 40 {
 			clients = append(clients[:40], "…")
 		}
+		r.core.Privacy.Grants = append(r.core.Privacy.Grants, model.PrivacyGrant{
+			Service: svc.id,
+			Label:   svc.label,
+			Count:   total,
+			Clients: append([]string(nil), clients...),
+		})
 		res.findings = append(res.findings, finding(
 			"privacy_grants", "privacy_grants."+svc.slug, model.SeverityInfo,
 			fmt.Sprintf("%s授权：%d 个客户端", svc.label, total),

@@ -8,9 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
-	"gecko/internal/execx"
 	"gecko/internal/model"
 )
 
@@ -29,8 +27,9 @@ type launchDir struct {
 	scope string
 }
 
-// runPersistence inspects launchd plists and flags entries that run from
-// suspicious paths or through an interpreter.
+// runPersistence inspects launchd plists, records every valid entry into the
+// factual inventory (with light signature metadata) and flags entries matching
+// offline rules.
 func runPersistence(r *runner) checkRun {
 	res := checkRun{findings: []model.Finding{}}
 	dirs := []launchDir{
@@ -42,6 +41,19 @@ func runPersistence(r *runner) checkRun {
 	scanned := 0
 	dirFailures := 0
 	itemFailures := 0
+	sigCache := map[string]signInfo{}
+
+	cachedSig := func(prog string) signInfo {
+		if prog == "" || !filepath.IsAbs(prog) {
+			return signInfo{}
+		}
+		if s, ok := sigCache[prog]; ok {
+			return s
+		}
+		s := signerOf(prog)
+		sigCache[prog] = s
+		return s
+	}
 
 	for _, d := range dirs {
 		entries, err := os.ReadDir(d.path)
@@ -55,11 +67,11 @@ func runPersistence(r *runner) checkRun {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".plist") {
 				continue
 			}
-			if scanned >= 300 || len(res.findings) >= maxFindings {
+			if scanned >= 300 {
 				break
 			}
 			path := filepath.Join(d.path, e.Name())
-			raw, _, err := execx.Run(2*time.Second, "plutil", "-convert", "json", "-o", "-", path)
+			raw, _, err := runCmd("plutil", "-convert", "json", "-o", "-", path)
 			if err != nil {
 				itemFailures++
 				continue
@@ -80,6 +92,11 @@ func runPersistence(r *runner) checkRun {
 				program = args[0]
 				args = args[1:]
 			}
+			label := pl.Label
+			if label == "" {
+				label = strings.TrimSuffix(e.Name(), ".plist")
+			}
+
 			sev, reason := evaluateLaunch(program, args, r.home)
 			envInject := ""
 			for _, key := range []string{"DYLD_INSERT_LIBRARIES", "DYLD_FRAMEWORK_PATH", "LD_PRELOAD"} {
@@ -90,12 +107,42 @@ func runPersistence(r *runner) checkRun {
 					break
 				}
 			}
-			if sev == "" {
-				continue
+
+			sig := cachedSig(program)
+			scriptPath := resolveTargetScript(program, args, r.home)
+			scriptHits, scriptHigh := inspectScriptFile(scriptPath)
+			if scriptHigh != "" && sev != model.SeverityHigh {
+				sev = model.SeverityHigh
+				reason = scriptHigh
 			}
-			label := pl.Label
-			if label == "" {
-				label = strings.TrimSuffix(e.Name(), ".plist")
+			if sig.Status == "invalid" && sev != model.SeverityHigh {
+				sev = model.SeverityHigh
+				reason = "可执行文件代码签名校验失败 (invalid)"
+			}
+			item := model.PersistenceItem{
+				Kind:        "launchd",
+				Name:        label,
+				Scope:       d.scope,
+				Path:        path,
+				Program:     program,
+				Args:        strings.Join(args, " "),
+				RunAtLoad:   pl.RunAtLoad,
+				Disabled:    pl.Disabled,
+				Signature:   sig.Status,
+				Signer:      sig.Authority,
+				TeamID:      sig.TeamID,
+				VerifyError: sig.VerifyError,
+				ScriptHits:  scriptHits,
+				Flagged:     sev != "",
+				FlagReason:  reason,
+			}
+			if pl.StartInterval > 0 {
+				item.Schedule = fmt.Sprintf("every %ds", pl.StartInterval)
+			}
+			r.addPersistenceItem(item)
+
+			if sev == "" || len(res.findings) >= maxFindings {
+				continue
 			}
 			ev := map[string]any{
 				"plist":       path,
@@ -104,6 +151,16 @@ func runPersistence(r *runner) checkRun {
 				"program":     program,
 				"run_at_load": pl.RunAtLoad,
 				"reason":      reason,
+				"signature":   sig.Status,
+			}
+			if sig.Authority != "" {
+				ev["signer"] = sig.Authority
+			}
+			if sig.TeamID != "" {
+				ev["team_id"] = sig.TeamID
+			}
+			if sig.VerifyError != "" {
+				ev["verify_error"] = sig.VerifyError
 			}
 			if len(args) > 0 {
 				ev["args"] = strings.Join(args, " ")
@@ -117,11 +174,22 @@ func runPersistence(r *runner) checkRun {
 			if envInject != "" {
 				ev["env_injection"] = envInject
 			}
-			applySignature(ev, program)
+			if len(scriptHits) > 0 {
+				ev["script"] = scriptPath
+				ev["script_hits"] = scriptHits
+			}
+			kind := "persistence.suspicious_launch_item"
+			title := "可疑启动项：" + label
+			if sig.Status == "invalid" {
+				kind = "persistence.invalid_signature"
+				title = "启动项代码签名无效：" + label
+			} else if scriptHigh != "" {
+				kind = "persistence.suspicious_script_content"
+			}
 
 			res.findings = append(res.findings, finding(
-				"persistence", "persistence.suspicious_launch_item", sev,
-				"可疑启动项："+label,
+				"persistence", kind, sev,
+				title,
 				"开机启动项 "+label+"（"+d.scope+"）启动 "+program+"；判定原因："+reason+"。",
 				ev,
 			))
@@ -143,4 +211,9 @@ func runPersistence(r *runner) checkRun {
 	runLoginHooks(r, &res)
 	runBTM(r, &res)
 	return res
+}
+
+// userCrontabFiles lists per-user crontab files. Only root can read them.
+func userCrontabFiles() []string {
+	return globFiles("/usr/lib/cron/tabs/*")
 }

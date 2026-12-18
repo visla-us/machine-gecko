@@ -6,16 +6,19 @@
 
 | 路径 | 作用 |
 |---|---|
-| `main.go` | CLI（`check` / `baseline save` / `--json` / `--only` / `--sudo` / `--baseline`）与终端三段式输出、打码 |
-| `internal/model/model.go` | JSON schema：`Report`、`Core`（系统核心说明）、`Check`、`Finding`、`PostureItem` |
-| `internal/check/check.go` | 检查项注册表（`checkIDs` / `checkDescriptions` / `checkRank`）、`runner`、`Option`、`Run`、`finding()`、排序 |
+| `main.go` | CLI（`check` / `baseline save` / `--format` / `--json` / `--only` / `--sudo` / `--baseline` / `--timeout` / `--exit-zero`）、三章编号事实排版、TTY 实时 loading spinner 与色彩、退出码（0 / 2） |
+| `term_unix.go` | `TIOCGWINSZ` 终端列宽检测（自适应分隔线宽度） |
+| `internal/model/model.go` | JSON schema 2：`Report`、`Core`（10 块事实清点清单）、`Check`（含 `duration_ms`）、`CheckEvent`（流式）、`Summary`、`Finding`、`PostureItem` |
+| `internal/check/check.go` | 采集项注册表（`checkIDs` / `checkDescriptions` / `checkRank`）、`runner`、`Options`（含 `OnStart` / `Emit`）、`Run`、`finding()`、排序 |
+| `internal/check/exec.go` | 并发安全的命令策略：`configureExec` / `runCmd` / `cmdText` / `timedOutMark` / `timeoutNote` / `cmdFailure` |
 | `internal/check/priv.go` | 提权只读工具：`runPriv`、`readFilePriv`、`appendNote` |
 | `internal/check/path.go` | `suspiciousPath`：临时/下载/缓存/隐藏目录判定与开发者目录白名单 |
+| `internal/check/resources*.go` | 资源与流量模块（负载、磁盘、聚合 Top 30 CPU/内存/macOS `nettop`/Linux `/proc/*/io`） |
 | `internal/check/*_<os>.go` | 平台实现（`//go:build darwin` / `//go:build linux`） |
 | `internal/check/*_test.go` | 单元测试（纯解析函数放通用文件里，平台函数用带 build tag 的测试文件） |
-| `internal/execx/execx.go` | 带超时、固定 `LC_ALL=C` 的命令执行 |
-| `internal/redact/redact.go` | 输出前脱敏与截断（`finding()` 自动应用） |
-| `skill/SKILL.md` | agent 解读 JSON、报告三段式模板、打码规则、常见判断提示 |
+| `internal/execx/execx.go` | 命令执行：固定 `LC_ALL=C`、**默认不限时**、可选 `Options.Timeout`（超时返回 `ErrTimeout` 并保留已捕获输出）、慢命令回调 `OnSlow` |
+| `internal/redact/` | 输出前凭据脱敏与截断（`finding()` 与 `SanitizeReport()` 全量覆盖） |
+| `skill/SKILL.md` | Agent 两阶段工作流（全局普查 + 有护栏的定向只读深挖）与报告三段式模板 |
 | `README.md` | 面向用户：安装、检查项表、判定规则、JSON、安全边界 |
 | `CHECKS.md` | 当前检查项目录：每个检查项的 kind、严重度、触发条件、证据字段与权限 |
 | `scripts/release.sh` | 产物构建（4 平台二进制 + skill 包 + `SHA256SUMS`） |
@@ -41,11 +44,14 @@ loadProcesses() 等一次性采集
 runPersistence / runProcesses / runListeners / ...  →  checkRun{findings, posture, note, status}
       │
       ▼
-check.Run() 汇总：core、checks[]、posture[]、findings[]、stats
+check.Run() 逐项执行：每完成一项就 Emit(CheckEvent)，同时汇总 core、checks[]、posture[]、findings[]、stats
       │
-      ├── main.go > 终端三段式（Checklist / 系统核心说明 / 分析报告）
-      └── --json  →  agent 按 SKILL.md 生成同样三段式报告
+      ├── main.go > --format text   三章带编号事实清单 + 交互实时 loading + 底部汇总（默认，不做安全定性）
+      ├── main.go > --format json   整份 schema 2 JSON（--json 别名）
+      └── main.go > --format jsonl  每项一行 JSON + 汇总行
 ```
+
+进度与慢命令提示写 stderr，结果写 stdout：机器可读格式的 stdout 保持干净。
 
 ## 新增一个检查项
 
@@ -64,13 +70,15 @@ go vet ./...
 go test ./...
 GOOS=linux GOARCH=amd64 go vet ./...
 GOOS=linux GOARCH=amd64 go build -o /tmp/gecko-linux .
-go run . check --only <你的检查项> --json
+go run . check --only <你的检查项> --format json
 ```
 
 ## 必须遵守的约束
 
 - **只读、无网络**：不 kill 进程、不删文件、不改配置、不联网、不写状态文件（唯一例外是用户显式执行 `gecko baseline save`）。
-- **命令必须通过 `execx.Run` 或 `r.runPriv`**：带超时，禁止 `sh -c` 拼接字符串；解析系统命令输出时依赖 `LC_ALL=C`（`execx` 已设置）。
+- **命令必须通过 `runCmd` 或 `r.runPriv`**：禁止 `sh -c` 拼接字符串；解析系统命令输出时依赖 `LC_ALL=C`（`execx` 已设置）。**不要自己给命令加超时**：默认不限时是刻意设计（被杀掉的命令会造成看不见的覆盖降级），上限由调用方通过 `--timeout` 统一决定。
+- **失败原因必须分类**：命令失败/超时/权限不足用 `cmdFailure(err, errOut)` 生成 note，禁止统一写成「不可用」；超时要保留已捕获的部分输出（`err != nil` 但 `out` 非空时继续解析）。`Run()` 会把 `--timeout` 杀掉的命令汇总成该检查项的 note。
+- **默认运行必须零交互**：会弹系统授权框或等待输入的命令（如 `sfltool dumpbtm`）只能放进 root 档（`r.isRoot` / `r.priv`），普通用户下写成 note 覆盖缺口。
 - **不读敏感内容**：不读私钥、keychain、浏览器数据、环境变量值；只读检查所需的最小文件集合/元数据。
 - **权限如实上报**：能用 `r.readFilePriv(path, limit)` / `r.runPriv` 的优先用；拿不到权限就 `skipped` 或 `note`，绝不当作"正常"。
 - **不要自己处理 sudo 密码**：只走 `r.runPriv`（`sudo -n`），凭据由用户 `sudo -v` 或 `sudo "$(command -v gecko)" check` 提供。
@@ -95,9 +103,9 @@ go run . check --only <你的检查项> --json
 - **严重度宁低勿高**：拿不准时用 `review` 并在 `detail` 给出确认问题；只有明确的高风险暴露/执行/持久化才 `high`。
 - **不要重复报同一事实**：同一件事只在一个检查项里产出 finding（例如 SSH 公钥在 `persistence`，`remote_access` 只引用数量）。
 
-## 系统核心说明（Core）
+## 事实清点（Core）
 
-报告第二部分来自 `model.Report.Core`（`accounts` / `remote` / `listeners` / `persistence` / `integrity`）。如果新检查产生的是**正常态也需要展示的系统事实**（例如某类账号、服务、端口的汇总），把它写进 `r.core` 对应结构，并在 `internal/check/check.go` 的 `newRunner` 里初始化切片（保证 JSON 输出 `[]` 而非 `null`）。如果只是 findings/计数，放 `r.stats` 或 `checks[]` 即可。
+JSON schema 2 的 `model.Report.Core` 包含完整、脱敏的事实清点清单（`accounts` / `remote` / `listeners` / `outbound` / `persistence` / `processes` / `privacy` / `apps` / `resources` / `integrity`）。凡是终端展示和 LLM 语义研判需要的事实（例如全部启动项、定时任务、非系统进程摘要、对外连接、应用签名、资源与流量 Top 30、TCC 客户端、hosts 自定义项），都应写进 `r.core` 并在 `internal/redact/report.go` 的 `SanitizeReport` 中做脱敏清理；不要只在命中固定规则时才保留数据。`findings[]` 则仅作为离线确定性规则命中的客观线索。
 
 ## 常见坑
 
@@ -107,15 +115,18 @@ go run . check --only <你的检查项> --json
 - **`dpkg -V` 的 `?????????`** 是 dpkg 无法校验（无 md5 记录，如 `/boot` 文件），不是篡改；`c` 标记的是配置文件改动，通常只计数不报 finding。
 - **`sudo` 在 Linux 会把 `HOME` 重置为 `/root`**：一律用 `r.home`。
 - **`main.go` 的 `usageText` 是反引号原样字符串**：里面不能出现反引号字符。
-- **macOS BTM**：`sfltool dumpbtm` 较慢（约 4 秒）且只调用一次，解析在 `persist_darwin_extra.go`；`btmURLPath` 要把 `file://` URL 解码成路径。
+- **macOS BTM**：`sfltool dumpbtm` 只在 root 档跑（普通用户可能弹系统授权框），解析在 `persist_darwin_extra.go`；`btmURLPath` 要把 `file://` URL 解码成路径。不要给它加回默认路径，也不要用超时去"解决"弹窗。
+- **root 档别把检查变窄**：`crontab -l` 在 root 下只看得到 root 自己的 crontab（用 `userCrontabFiles()` 读所有用户）；`defaults read <域>` 不带绝对路径时读的是当前用户域（LoginHook 用 `loginwindowDomain` 绝对路径）；`SUDO_USER` 缺失时 `homeResolutionNote()` 必须在相关检查项写 note。
 - **`baseline` 只跟踪固定关键文件 + 少量 glob**（见 `baseline.go` 的 `baselineTargets`）；新增跟踪目标时同步 `baselineSeverity` 与 README。
 
 ## 评审提交前检查清单
 
 - [ ] `gofmt -l .` 无输出，`go vet ./...` / `go test ./...` 通过
 - [ ] `GOOS=linux GOARCH=amd64 go vet ./...` 与构建通过（darwin/linux 两边都能编译）
-- [ ] 新检查项在 `--only <id>` 下单独跑通，`--json` 结构符合 schema
+- [ ] 新检查项在 `--only <id>` 下单独跑通，`--format json` 结构符合 schema
 - [ ] 没有引入网络/写操作/shell 拼接/敏感信息读取
+- [ ] 没有给命令加超时；失败路径用 `cmdFailure` 分类而不是写成「不可用」
+- [ ] 默认路径零交互（不弹窗、不等待输入）；需要授权的命令只在 root 档
 - [ ] 多条结果有合并与上限；缺权限走 `skipped` / `note`
 - [ ] `CHECKS.md`、`README.md`、`skill/SKILL.md`（严重度与报告提示）、`RELEASE_NOTES.md` 已更新
 - [ ] 新增/修改的判定函数有单元测试，测试不依赖宿主机状态

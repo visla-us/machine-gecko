@@ -5,7 +5,6 @@ package check
 import (
 	"regexp"
 	"strings"
-	"time"
 
 	"gecko/internal/model"
 )
@@ -16,7 +15,7 @@ func runPosture(r *runner) checkRun {
 	res := checkRun{findings: []model.Finding{}}
 
 	// SIP
-	if out, ok := cmdText(3*time.Second, "csrutil", "status"); !ok {
+	if out, ok := cmdText("csrutil", "status"); !ok {
 		res.addPosture("sip", "unknown", firstNonEmpty(out, "csrutil 不可用"))
 	} else if strings.Contains(out, "status: enabled") {
 		res.addPosture("sip", "ok", "enabled")
@@ -27,7 +26,7 @@ func runPosture(r *runner) checkRun {
 	}
 
 	// FileVault
-	if out, ok := cmdText(3*time.Second, "fdesetup", "status"); !ok {
+	if out, ok := cmdText("fdesetup", "status"); !ok {
 		res.addPosture("filevault", "unknown", firstNonEmpty(out, "fdesetup 不可用"))
 	} else if strings.Contains(out, "FileVault is On") {
 		res.addPosture("filevault", "ok", "on")
@@ -38,7 +37,7 @@ func runPosture(r *runner) checkRun {
 	}
 
 	// Gatekeeper
-	if out, ok := cmdText(3*time.Second, "spctl", "--status"); !ok {
+	if out, ok := cmdText("spctl", "--status"); !ok {
 		res.addPosture("gatekeeper", "unknown", firstNonEmpty(out, "spctl 不可用"))
 	} else if strings.Contains(out, "enabled") {
 		res.addPosture("gatekeeper", "ok", "enabled")
@@ -50,7 +49,7 @@ func runPosture(r *runner) checkRun {
 
 	// Application firewall
 	const fwBin = "/usr/libexec/ApplicationFirewall/socketfilterfw"
-	if out, ok := cmdText(3*time.Second, fwBin, "--getglobalstate"); !ok {
+	if out, ok := cmdText(fwBin, "--getglobalstate"); !ok {
 		res.addPosture("firewall", "unknown", firstNonEmpty(out, "socketfilterfw 不可用"))
 	} else if m := firewallState.FindStringSubmatch(out); len(m) == 2 {
 		if m[1] == "0" {
@@ -64,7 +63,7 @@ func runPosture(r *runner) checkRun {
 
 	// XProtect version (informational).
 	const xprotectPlist = "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist"
-	if out, ok := cmdText(3*time.Second, "defaults", "read", xprotectPlist, "CFBundleShortVersionString"); ok && out != "" {
+	if out, ok := cmdText("defaults", "read", xprotectPlist, "CFBundleShortVersionString"); ok && out != "" {
 		res.posture = append(res.posture, model.PostureItem{Name: "xprotect", Status: "ok", Detail: firstLine(out)})
 	} else {
 		res.posture = append(res.posture, model.PostureItem{Name: "xprotect", Status: "unknown", Detail: "无法读取 XProtect 版本"})

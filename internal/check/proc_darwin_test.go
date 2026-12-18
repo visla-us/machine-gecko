@@ -35,4 +35,17 @@ func TestParsePS(t *testing.T) {
 	if procs[2].Exe != "/Applications/My App.app/Contents/MacOS/My App" || procs[2].ElapsedSec != 13*60+22 {
 		t.Errorf("unexpected third proc: %+v", procs[2])
 	}
+
+	full := "    1     0     0 52-14:54:20   0.1 442:52.71  15040 /sbin/launchd\n" +
+		"  200     1   501    01:10:00  12.5  10:05.10 102400 /Applications/My App.app/Contents/MacOS/My App\n"
+	fp := parsePS(full)
+	if len(fp) != 2 {
+		t.Fatalf("full ps got %d procs, want 2", len(fp))
+	}
+	if fp[0].CPUTimeSec != 442*60+52 || fp[0].RSSKB != 15040 || fp[0].CPUPct != 0.1 {
+		t.Errorf("unexpected full[0]: %+v", fp[0])
+	}
+	if fp[1].Exe != "/Applications/My App.app/Contents/MacOS/My App" || fp[1].CPUTimeSec != 10*60+5 || fp[1].RSSKB != 102400 {
+		t.Errorf("unexpected full[1]: %+v", fp[1])
+	}
 }

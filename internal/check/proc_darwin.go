@@ -8,32 +8,32 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
-
-	"gecko/internal/execx"
 )
 
-// psRow matches pid, ppid, uid, elapsed time and the full executable path.
-// Passing each -o keyword separately keeps macOS ps from truncating comm to
-// 16 columns.
-var psRow = regexp.MustCompile(`^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$`)
+// psRowFull matches pid, ppid, uid, elapsed time, %cpu, cputime, rss (KB) and
+// the full executable path. Passing each -o keyword separately keeps macOS ps
+// from truncating comm to 16 columns.
+var (
+	psRowFull = regexp.MustCompile(`^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\d+(?:\.\d+)?)\s+(\S+)\s+(\d+)\s+(.+?)\s*$`)
+	psRow     = regexp.MustCompile(`^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$`)
+)
 
 var pidArgsRow = regexp.MustCompile(`^\s*(\d+)\s+(.*)$`)
 
 func loadProcesses() processLoadResult {
-	out, errOut, err := execx.Run(5*time.Second, "ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "uid=", "-o", "etime=", "-o", "comm=")
-	if err != nil {
-		msg := firstLine(errOut)
-		if msg == "" {
-			msg = firstLine(err.Error())
-		}
-		return processLoadResult{err: fmt.Errorf("ps: %s", msg)}
+	out, errOut, err := runCmd("ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "uid=", "-o", "etime=", "-o", "%cpu=", "-o", "cputime=", "-o", "rss=", "-o", "comm=")
+	if err != nil && strings.TrimSpace(out) == "" {
+		return processLoadResult{err: fmt.Errorf("ps: %s", cmdFailure(err, errOut))}
 	}
 	procs := parsePS(out)
 	if len(procs) == 0 {
 		return processLoadResult{err: fmt.Errorf("ps 输出为空或无法解析")}
 	}
 	result := processLoadResult{procs: procs}
+	if err != nil {
+		// Keep the partially captured list; say why it may be incomplete.
+		result.notes = append(result.notes, "进程列表可能不完整: "+cmdFailure(err, errOut))
+	}
 	var resolveErr error
 	result.procs, resolveErr = resolveRelativeExes(result.procs)
 	if resolveErr != nil {
@@ -48,20 +48,43 @@ func loadProcesses() processLoadResult {
 func parsePS(out string) []Proc {
 	var procs []Proc
 	for _, line := range strings.Split(out, "\n") {
-		m := psRow.FindStringSubmatch(line)
-		if m == nil {
+		if m := psRowFull.FindStringSubmatch(line); m != nil {
+			pid, _ := strconv.Atoi(m[1])
+			ppid, _ := strconv.Atoi(m[2])
+			uid, _ := strconv.Atoi(m[3])
+			cpuPct, _ := strconv.ParseFloat(m[5], 64)
+			rssKB, _ := strconv.ParseInt(m[7], 10, 64)
+			procs = append(procs, Proc{
+				PID: pid, PPID: ppid, UID: uid,
+				ElapsedSec: parseEtime(m[4]),
+				CPUPct:     cpuPct,
+				CPUTimeSec: parseCPUTime(m[6]),
+				RSSKB:      rssKB,
+				Exe:        strings.TrimSpace(m[8]),
+			})
 			continue
 		}
-		pid, _ := strconv.Atoi(m[1])
-		ppid, _ := strconv.Atoi(m[2])
-		uid, _ := strconv.Atoi(m[3])
-		procs = append(procs, Proc{
-			PID: pid, PPID: ppid, UID: uid,
-			ElapsedSec: parseEtime(m[4]),
-			Exe:        strings.TrimSpace(m[5]),
-		})
+		if m := psRow.FindStringSubmatch(line); m != nil {
+			pid, _ := strconv.Atoi(m[1])
+			ppid, _ := strconv.Atoi(m[2])
+			uid, _ := strconv.Atoi(m[3])
+			procs = append(procs, Proc{
+				PID: pid, PPID: ppid, UID: uid,
+				ElapsedSec: parseEtime(m[4]),
+				Exe:        strings.TrimSpace(m[5]),
+			})
+		}
 	}
 	return procs
+}
+
+// parseCPUTime parses macOS ps cputime values such as "442:52.71", "1:02:03"
+// or "2-03:04:05" into whole seconds.
+func parseCPUTime(s string) int64 {
+	if i := strings.Index(s, "."); i >= 0 {
+		s = s[:i]
+	}
+	return parseEtime(s)
 }
 
 // parseEtime parses ps etime values such as "30-19:10:10", "02:11:33",
@@ -90,7 +113,7 @@ func parseEtime(s string) int64 {
 
 // fillArgs reads full command lines for all processes in one ps call.
 func fillArgs(procs []Proc) error {
-	out, errOut, err := execx.Run(5*time.Second, "ps", "-ax", "-o", "pid=", "-o", "args=")
+	out, errOut, err := runCmd("ps", "-ax", "-o", "pid=", "-o", "args=")
 	if err != nil {
 		msg := firstLine(errOut)
 		if msg == "" {
@@ -131,7 +154,7 @@ func resolveRelativeExes(procs []Proc) ([]Proc, error) {
 	if len(pids) == 0 {
 		return procs, nil
 	}
-	out, _, err := execx.Run(4*time.Second, "lsof", "-a", "-d", "txt", "-Fn", "-p", strings.Join(pids, ","))
+	out, _, err := runCmd("lsof", "-a", "-d", "txt", "-Fn", "-p", strings.Join(pids, ","))
 	if err != nil && out == "" {
 		return procs, err
 	}
@@ -175,7 +198,7 @@ func processCwdMap(pids []int) map[int]string {
 	for _, pid := range pids {
 		parts = append(parts, strconv.Itoa(pid))
 	}
-	raw, _, err := execx.Run(3*time.Second, "lsof", "-a", "-d", "cwd", "-Fn", "-p", strings.Join(parts, ","))
+	raw, _, err := runCmd("lsof", "-a", "-d", "cwd", "-Fn", "-p", strings.Join(parts, ","))
 	if err != nil && raw == "" {
 		return out
 	}
@@ -196,7 +219,7 @@ func processCwdMap(pids []int) map[int]string {
 }
 
 func osVersion() string {
-	out, _, err := execx.Run(3*time.Second, "sw_vers", "-productVersion")
+	out, _, err := runCmd("sw_vers", "-productVersion")
 	if err != nil {
 		return ""
 	}
