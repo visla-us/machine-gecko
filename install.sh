@@ -11,13 +11,16 @@
 # 环境变量：
 #   GECKO_BIN_DIR       二进制目录（默认 $HOME/.local/bin）
 #   KABI_BIN_DIR        兼容旧约定，作为 GECKO_BIN_DIR 的候选
-#   GECKO_SKILLS_DIR    agent skills 目录（默认 $HOME/.agents/skills）
-#   GECKO_VERSION       remote 模式的版本（默认 0.2.0）
+#   GECKO_SKILLS_DIR    指定 agent skills 目录（支持用 : 分隔多个目录）；
+#                       未指定时默认链接到 $HOME/.agents/skills（若存在
+#                       $HOME/.claude 则同时链接到 $HOME/.claude/skills）
+#   GECKO_VERSION       remote 模式的版本（默认 0.2.1）
 #   GECKO_RELEASE_BASE  release 资源目录（覆盖内置默认值），例如
-#                       https://host/org/machine-gecko/releases/download/v0.2.0
+#                       https://host/org/machine-gecko/releases/download/v0.2.1
 #
 # 用法：
-#   install.sh [--uninstall]
+#   install.sh [--skills-dir <dir>]... [--no-skill]
+#   install.sh --uninstall [--skills-dir <dir>]...
 #   install.sh --help
 if [ -z "${BASH_VERSION:-}" ]; then
   echo "install: 请使用 bash 运行此脚本（curl ... | bash）" >&2
@@ -27,30 +30,149 @@ set -euo pipefail
 
 name="gecko"
 skill_name="machine-gecko"
-default_version="0.2.0"
+default_version="0.2.1"
 # 维护者：发布前把这里设为 release 下载前缀，例如
 #   https://github.com/<org>/machine-gecko/releases/download
 #（也可在安装时用 GECKO_RELEASE_BASE 覆盖；脚本会自动补上 /v<version>）
 DEFAULT_RELEASE_BASE="${GECKO_DEFAULT_RELEASE_BASE:-https://github.com/visla-us/machine-gecko/releases/download}"
 
 bin_dir="${GECKO_BIN_DIR:-${KABI_BIN_DIR:-$HOME/.local/bin}}"
-skills_dir="${GECKO_SKILLS_DIR:-$HOME/.agents/skills}"
 share_dir="${GECKO_SHARE_DIR:-$HOME/.local/share/machine-gecko}"
 
 step() { printf '==> %s\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
 
 usage() {
-  sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<'EOF'
+安装 gecko（本地安全检查二进制）及其 agent skill。
+
+用法:
+  install.sh [--skills-dir <dir>]... [--no-skill]
+  install.sh --uninstall [--skills-dir <dir>]...
+  install.sh --help
+
+选项:
+  --skills-dir <dir>  指定 skill 软链所在目录（可重复传入多次，或用 : 分隔多个目录）。
+                      显式指定时仅链接到所选目录，不再自动链接到默认目录。
+  --no-skill          仅安装二进制，不链接 skill。
+  --uninstall         卸载二进制与对应目录的 skill 软链。
+  -h, --help          显示此帮助。
+
+环境变量:
+  GECKO_BIN_DIR       二进制目录（默认 $HOME/.local/bin）
+  KABI_BIN_DIR        兼容旧约定，作为 GECKO_BIN_DIR 的候选
+  GECKO_SKILLS_DIR    指定 agent skills 目录（支持用 : 分隔多个目录；--skills-dir 优先）
+  GECKO_VERSION       remote 模式的版本（默认 0.2.1）
+  GECKO_RELEASE_BASE  release 资源目录（覆盖内置默认值）
+EOF
+}
+
+expand_tilde() {
+  local p="$1"
+  case "$p" in
+    "~") p="$HOME" ;;
+    "~/"*) p="$HOME/${p#"~/"}" ;;
+  esac
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
+skill_dirs=()
+append_skill_dirs() {
+  local raw="$1" item expanded existing dup
+  local old_ifs="$IFS"
+  IFS=':'
+  # shellcheck disable=SC2086
+  set -f
+  for item in $raw; do
+    [ -z "$item" ] && continue
+    expanded="$(expand_tilde "$item")"
+    dup=0
+    if [ "${#skill_dirs[@]}" -gt 0 ]; then
+      for existing in "${skill_dirs[@]}"; do
+        if [ "$existing" = "$expanded" ]; then
+          dup=1
+          break
+        fi
+      done
+    fi
+    if [ "$dup" -eq 0 ]; then
+      skill_dirs+=("$expanded")
+    fi
+  done
+  set +f
+  IFS="$old_ifs"
 }
 
 uninstall=0
-case "${1:-}" in
-  "") ;;
-  --uninstall) uninstall=1 ;;
-  -h|--help) usage; exit 0 ;;
-  *) echo "install: 未知参数: $1" >&2; exit 2 ;;
-esac
+no_skill=0
+cli_skills_specified=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --uninstall)
+      uninstall=1
+      shift
+      ;;
+    --no-skill)
+      no_skill=1
+      shift
+      ;;
+    --skills-dir)
+      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "install: --skills-dir 需要指定目录参数" >&2
+        exit 2
+      fi
+      cli_skills_specified=1
+      append_skill_dirs "$2"
+      shift 2
+      ;;
+    --skills-dir=*)
+      val="${1#--skills-dir=}"
+      if [ -z "$val" ]; then
+        echo "install: --skills-dir 需要指定目录参数" >&2
+        exit 2
+      fi
+      cli_skills_specified=1
+      append_skill_dirs "$val"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "install: 未知参数: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$no_skill" -eq 1 ] && [ "$cli_skills_specified" -eq 1 ]; then
+  echo "install: --no-skill 与 --skills-dir 不能同时使用" >&2
+  exit 2
+fi
+
+if [ "$no_skill" -eq 0 ]; then
+  if [ "$cli_skills_specified" -eq 1 ]; then
+    if [ "${#skill_dirs[@]}" -eq 0 ]; then
+      echo "install: --skills-dir 未包含有效目录" >&2
+      exit 2
+    fi
+  elif [ -n "${GECKO_SKILLS_DIR:-}" ]; then
+    append_skill_dirs "$GECKO_SKILLS_DIR"
+    if [ "${#skill_dirs[@]}" -eq 0 ]; then
+      echo "install: GECKO_SKILLS_DIR 未包含有效目录" >&2
+      exit 2
+    fi
+  else
+    skill_dirs=("$HOME/.agents/skills")
+    if [ -d "$HOME/.claude" ]; then
+      skill_dirs+=("$HOME/.claude/skills")
+    fi
+  fi
+fi
 
 script_dir=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
@@ -79,39 +201,36 @@ detect_platform() {
 }
 
 link_skill() {
-  local target="$1" link="$skills_dir/$skill_name"
-  if [ -e "$link" ] && [ ! -L "$link" ]; then
-    echo "install: $link 已存在且不是软链接，跳过 skill 链接" >&2
-    return 1
+  local target="$1" dir link failed=0
+  if [ "$no_skill" -eq 1 ] || [ "${#skill_dirs[@]}" -eq 0 ]; then
+    return 0
   fi
-  mkdir -p "$skills_dir"
-  ln -sfn "$target" "$link"
-  step "链接 skill: $link -> $target"
-  if [ -d "$HOME/.claude" ]; then
-    local clink="$HOME/.claude/skills/$skill_name"
-    if [ -e "$clink" ] && [ ! -L "$clink" ]; then
-      echo "install: $clink 已存在且不是软链接，跳过 Claude skill 链接" >&2
-    else
-      mkdir -p "$HOME/.claude/skills"
-      ln -sfn "$target" "$clink"
-      step "链接 skill: $clink -> $target"
+  for dir in "${skill_dirs[@]}"; do
+    link="$dir/$skill_name"
+    if [ -e "$link" ] && [ ! -L "$link" ]; then
+      echo "install: $link 已存在且不是软链接，跳过 skill 链接" >&2
+      failed=1
+      continue
     fi
-  fi
+    mkdir -p "$dir"
+    ln -sfn "$target" "$link"
+    step "链接 skill: $link -> $target"
+  done
+  return "$failed"
 }
 
 unlink_skill() {
-  local link="$skills_dir/$skill_name"
-  if [ -L "$link" ]; then
-    rm -f "$link"
-    step "移除 $link"
+  local dir link
+  if [ "${#skill_dirs[@]}" -eq 0 ]; then
+    return 0
   fi
-  if [ -d "$HOME/.claude" ]; then
-    local clink="$HOME/.claude/skills/$skill_name"
-    if [ -L "$clink" ]; then
-      rm -f "$clink"
-      step "移除 $clink"
+  for dir in "${skill_dirs[@]}"; do
+    link="$dir/$skill_name"
+    if [ -L "$link" ]; then
+      rm -f "$link"
+      step "移除 $link"
     fi
-  fi
+  done
 }
 
 if [ "$uninstall" -eq 1 ]; then
@@ -183,13 +302,19 @@ if [ "$local_mode" -eq 0 ]; then
 
   step "下载 $asset"
   curl -fsSL "$base/$asset" -o "$tmp/$asset"
-  step "下载 machine-gecko-skill.tar.gz"
-  curl -fsSL "$base/machine-gecko-skill.tar.gz" -o "$tmp/machine-gecko-skill.tar.gz"
+  if [ "$no_skill" -eq 0 ]; then
+    step "下载 machine-gecko-skill.tar.gz"
+    curl -fsSL "$base/machine-gecko-skill.tar.gz" -o "$tmp/machine-gecko-skill.tar.gz"
+  fi
   step "下载 SHA256SUMS"
   curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
 
   step "核验 SHA-256"
-  verify_sums "$tmp" "$asset" machine-gecko-skill.tar.gz
+  if [ "$no_skill" -eq 0 ]; then
+    verify_sums "$tmp" "$asset" machine-gecko-skill.tar.gz
+  else
+    verify_sums "$tmp" "$asset"
+  fi
 
   step "安装二进制到 $bin_dir/$name"
   if [ -n "$existing_version" ]; then
@@ -199,12 +324,14 @@ if [ "$local_mode" -eq 0 ]; then
   install -m 0755 "$tmp/$asset" "$bin_dir/.$name.new.$$"
   mv -f "$bin_dir/.$name.new.$$" "$bin_dir/$name"
 
-  step "解压 skill 到 $share_dir"
-  rm -rf "$share_dir"
-  mkdir -p "$share_dir"
-  tar -xzf "$tmp/machine-gecko-skill.tar.gz" -C "$share_dir"
+  if [ "$no_skill" -eq 0 ]; then
+    step "解压 skill 到 $share_dir"
+    rm -rf "$share_dir"
+    mkdir -p "$share_dir"
+    tar -xzf "$tmp/machine-gecko-skill.tar.gz" -C "$share_dir"
 
-  link_skill "$share_dir/skill"
+    link_skill "$share_dir/skill"
+  fi
 else
   # Local mode: build from source (or use dist/ prebuilt binary).
   if command -v go >/dev/null 2>&1; then

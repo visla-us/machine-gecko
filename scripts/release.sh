@@ -6,7 +6,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-0.2.1}"
 DIST="${DIST_DIR:-dist}"
 
 command -v go >/dev/null || { echo "release: go not found" >&2; exit 1; }

@@ -1,7 +1,7 @@
-# 当前采集项目录（v0.2.0 / schema 2）
+# 当前采集项目录（v0.2.1 / schema 2）
 
-本版本（v0.2.0，JSON schema 2）共 9 个采集项，按 `checks[]` 顺序列出。每个采集项同时产出两部分信息：
-1. **结构化事实清点（`core`）**：启动项与定时任务全量清单（含目标脚本摘录与真验签）、非系统第三方进程去重清单（含父进程与真验签）、对外监听端口与已建立外连、TCC 隐私授权明细、远程访问与 `sshd_config`/`ProxyCommand`、账号与登录、系统代理/自定义根证书/系统扩展/描述文件、已安装应用真验签、资源与流量 Top 30，供终端展示与 LLM 语义研判；
+本版本（v0.2.1，JSON schema 2）共 10 个采集项，按 `checks[]` 顺序列出。每个采集项同时产出两部分信息：
+1. **结构化事实清点（`core`）**：启动项与定时任务全量清单（含目标脚本摘录与真验签）、非系统第三方进程去重清单（含父进程与真验签）、对外监听端口与已建立外连、TCC 隐私授权明细、剪贴板工具与历史存储元信息（不读正文）、远程访问与 `sshd_config`/`ProxyCommand`、账号与登录、系统代理/自定义根证书/系统扩展/描述文件、已安装应用真验签、资源与流量 Top 30，供终端展示与 LLM 语义研判；
 2. **本地离线规则线索（`findings[]`）**：`kind` 统一为 `<检查项 ID>.<事件>`，作为确定性硬特征兜底（`posture` 不产生 finding，只写入 `posture[]`）。
 
 新增/修改采集项的流程与规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。
@@ -14,6 +14,7 @@
 | `processes` | 可疑进程、解释器脚本与第三方进程 | macOS / Linux | 无 | `ps`（含 `%cpu`/`cputime`/`rss` + `lsof -d txt`）/ `/proc`、父进程映射、非系统进程并发 `codesign` 真验签 |
 | `listeners` | 对外监听端口与已建立外连 | macOS / Linux | 非 root 时 Linux 可能看不到其他用户进程 | `lsof -iTCP -sTCP:LISTEN` & `ESTABLISHED` / `ss -ltnp` & `-tnp`、`lsof -d cwd` / `/proc/*/cwd` |
 | `privacy_grants` | macOS 隐私授权（TCC） | macOS（Linux skipped） | 完全磁盘访问权限（FDA，sudo 不能替代） | `~/Library/Application Support/com.apple.TCC/TCC.db`（sqlite3 只读） |
+| `clipboard` | 剪贴板管理工具、历史存储与后台监听 | macOS / Linux | 无 | 进程表、`/Applications` & `~/Applications`、常见剪贴板历史文件 `os.Stat` 元信息（绝不读内容） |
 | `remote_access` | 远程桌面、远程登录与 SSH 配置 | macOS / Linux | `sshd -T` 需 root（否则解析 sshd_config） | 进程表、监听端口、`/Applications`、`sshd_config`、`launchctl print-disabled system`、`~/.ssh` 权限与 `config` |
 | `accounts_login` | 账号、权限与登录历史 | macOS / Linux | `/etc/sudoers`、`/etc/shadow`、`lastb` 需 root | `dscl`、`defaults`、`/etc/passwd`、`/etc/group`、`last`、`lastb`、sudoers |
 | `system_integrity` | 系统文件、信任配置与应用签名 | macOS / Linux | 基线/包校验部分需 root（sudoers、shadow） | `/etc/hosts`、shell rc、stat 权限、`scutil --proxy`、`security dump-trust-settings`、`systemextensionsctl`、`profiles`、`/Applications` & `~/Applications` 并发 `codesign` 真验签、`/etc/ld.so.preload`、基线文件、`dpkg -V` / `rpm -Va` |
@@ -87,6 +88,20 @@
 | `privacy_grants.full_disk_access` | info | 完全磁盘访问 |
 | `privacy_grants.microphone` | info | 麦克风 |
 | `privacy_grants.camera` | info | 摄像头 |
+
+## clipboard
+
+**采集内容**：
+- 运行中与已安装的剪贴板工具（区分专用剪贴板管理器 `manager` 与含剪贴板历史功能的效率启动器 `launcher`），写入 `core.clipboard.running` 与 `core.clipboard.installed`；
+- 常见剪贴板管理工具本地历史存储文件的 `os.Stat` 元信息（`tool`、`path`、`size_bytes`、`mode`、`mod_time`、`loose_perm`），写入 `core.clipboard.history_files`；
+- 非剪贴板管理器的后台剪贴板监听/轮询进程（如 `wl-paste --watch`、shell/解释器循环调用 `pbpaste`/`xclip -o`/`xsel -o`/`NSPasteboard`/`pyperclip`、长驻剪贴板读取命令），写入 `core.clipboard.watchers`。
+- **严格隐私红线**：不调用 `pbpaste`/`xclip`/`wl-paste` 读取当前剪贴板，也不打开或读取任何历史存储文件的内容。
+
+| kind | 严重度 | 触发条件 |
+|---|---|---|
+| `clipboard.manager_running` | info | 专用剪贴板管理器正在运行（效率启动器仅记录清点不触发此 finding） |
+| `clipboard.history_loose_permissions` | review | 本地剪贴板历史存储文件对同组或其他用户可读/可写（`mode & 077 != 0`） |
+| `clipboard.watcher_process` | high / review | 脚本循环轮询读取剪贴板或可疑路径进程监听剪贴板 → high；`wl-paste --watch` 或其他长驻剪贴板读取进程 → review |
 
 ## remote_access
 
@@ -167,7 +182,7 @@
 - `checks[].status`：`ok` 或 `skipped`（带 `reason`）；`note` 表示部分内容因权限/工具缺失未读取；`duration_ms` 是该采集项耗时。
 - `posture[].status`：`ok`、`disabled`、`unknown`。
 - `findings[].severity`：`high` > `review` > `info` 排序输出（本地离线规则命中的客观特征线索，不代表最终安全结论）。
-- `core`：结构化全量事实清点（`accounts`、`remote`、`listeners`、`outbound`、`persistence`、`processes`、`privacy`、`apps`、`resources`、`integrity`），完整定义见 [model.go](internal/model/model.go)。
+- `core`：结构化全量事实清点（`accounts`、`remote`、`listeners`、`outbound`、`persistence`、`processes`、`privacy`、`clipboard`、`apps`、`resources`、`integrity`），完整定义见 [model.go](internal/model/model.go)。
 - `--format jsonl` 每完成一项输出一行 `{"type":"check",…}`（含该项的 `findings` / `posture` / `scanned` / `duration_ms`），最后一行是 `{"type":"summary",…}`。
 
 ## JSON 结构（schema 2）
@@ -176,7 +191,7 @@
 {
   "schema": 2,
   "tool": "gecko",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "collected_at": "2026-12-18T23:30:00+08:00",
   "host": {"os": "macos", "version": "15.8.1", "arch": "arm64", "hostname": "Example-Mac", "user": "alice"},
   "core": {
@@ -191,6 +206,7 @@
     },
     "processes": {"total": 520, "system_skipped": 450, "items": [{"name": "OrbStack", "exe": "/Applications/OrbStack.app/Contents/MacOS/OrbStack", "parent": "/sbin/launchd(1)", "count": 2, "pids": [410, 412], "uptime": "2d3h", "signature": "signed", "signer": "Developer ID Application: Orbital Labs"}]},
     "privacy": {"checked": true, "grants": [{"service": "kTCCServiceAccessibility", "label": "辅助功能", "count": 1, "clients": ["com.example.tool"]}]},
+    "clipboard": {"running": [{"name": "Maccy", "category": "manager", "pid": 512, "exe": "/Applications/Maccy.app/Contents/MacOS/Maccy", "parent": "/sbin/launchd(1)", "uptime": "3d2h"}], "installed": ["/Applications/Maccy.app"], "history_files": [{"tool": "Maccy", "path": "/Users/alice/Library/Containers/org.p0deje.Maccy/Data/Library/Application Support/Maccy/Storage.sqlite", "size_bytes": 147456, "mode": "0600", "mod_time": "2026-12-18T15:10:00Z"}]},
     "apps": {"total": 40, "unsigned_or_invalid": 1, "items": [{"name": "ExampleTool", "path": "/Applications/ExampleTool.app", "signature": "invalid", "verify_error": "file modified: /Applications/ExampleTool.app/Contents/Resources/helper.sh"}]},
     "resources": {
       "load_avg": "2.10 2.45 2.30",

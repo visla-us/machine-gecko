@@ -8,7 +8,7 @@
 |---|---|
 | `main.go` | CLI（`check` / `baseline save` / `--format` / `--json` / `--only` / `--sudo` / `--baseline` / `--timeout` / `--exit-zero`）、三章编号事实排版、TTY 实时 loading spinner 与色彩、退出码（0 / 2） |
 | `term_unix.go` | `TIOCGWINSZ` 终端列宽检测（自适应分隔线宽度） |
-| `internal/model/model.go` | JSON schema 2：`Report`、`Core`（10 块事实清点清单）、`Check`（含 `duration_ms`）、`CheckEvent`（流式）、`Summary`、`Finding`、`PostureItem` |
+| `internal/model/model.go` | JSON schema 2：`Report`、`Core`（11 块事实清点清单）、`Check`（含 `duration_ms`）、`CheckEvent`（流式）、`Summary`、`Finding`、`PostureItem` |
 | `internal/check/check.go` | 采集项注册表（`checkIDs` / `checkDescriptions` / `checkRank`）、`runner`、`Options`（含 `OnStart` / `Emit`）、`Run`、`finding()`、排序 |
 | `internal/check/exec.go` | 并发安全的命令策略：`configureExec` / `runCmd` / `cmdText` / `timedOutMark` / `timeoutNote` / `cmdFailure` |
 | `internal/check/priv.go` | 提权只读工具：`runPriv`、`readFilePriv`、`appendNote` |
@@ -105,7 +105,7 @@ go run . check --only <你的检查项> --format json
 
 ## 事实清点（Core）
 
-JSON schema 2 的 `model.Report.Core` 包含完整、脱敏的事实清点清单（`accounts` / `remote` / `listeners` / `outbound` / `persistence` / `processes` / `privacy` / `apps` / `resources` / `integrity`）。凡是终端展示和 LLM 语义研判需要的事实（例如全部启动项、定时任务、非系统进程摘要、对外连接、应用签名、资源与流量 Top 30、TCC 客户端、hosts 自定义项），都应写进 `r.core` 并在 `internal/redact/report.go` 的 `SanitizeReport` 中做脱敏清理；不要只在命中固定规则时才保留数据。`findings[]` 则仅作为离线确定性规则命中的客观线索。
+JSON schema 2 的 `model.Report.Core` 包含完整、脱敏的事实清点清单（`accounts` / `remote` / `listeners` / `outbound` / `persistence` / `processes` / `privacy` / `clipboard` / `apps` / `resources` / `integrity`）。凡是终端展示和 LLM 语义研判需要的事实（例如全部启动项、定时任务、非系统进程摘要、对外连接、剪贴板工具与历史文件元信息、应用签名、资源与流量 Top 30、TCC 客户端、hosts 自定义项），都应写进 `r.core` 并在 `internal/redact/report.go` 的 `SanitizeReport` 中做脱敏清理；不要只在命中固定规则时才保留数据。`findings[]` 则仅作为离线确定性规则命中的客观线索。
 
 ## 常见坑
 

@@ -15,7 +15,7 @@ import (
 	"gecko/internal/model"
 )
 
-var version = "0.2.0"
+var version = "0.2.1"
 
 const usageText = `gecko — 本机安全事实只读采集工具（macOS / Linux）
 
@@ -31,7 +31,7 @@ const usageText = `gecko — 本机安全事实只读采集工具（macOS / Linu
                       json   整份结构化事实 JSON（schema 2），供 Agent / LLM 深入分析
                       jsonl  每完成一项输出一行 JSON，最后一行是汇总
   --json            --format json 的别名
-  --only <list>     只运行指定采集项，逗号分隔。可选: persistence,processes,listeners,privacy_grants,remote_access,accounts_login,system_integrity,resources,posture
+  --only <list>     只运行指定采集项，逗号分隔。可选: persistence,processes,listeners,privacy_grants,clipboard,remote_access,accounts_login,system_integrity,resources,posture
   --sudo            同一终端已 sudo -v 缓存凭据时，用 sudo -n 执行需要权限的只读采集
   --baseline PATH   指定基线文件（默认 ~/.local/state/gecko/baseline.json，存在则自动对比）
   --no-baseline     本次不做基线对比
@@ -326,6 +326,7 @@ var checkNames = map[string]string{
 	"processes":        "进程与脚本",
 	"listeners":        "网络监听与外连",
 	"privacy_grants":   "隐私授权",
+	"clipboard":        "剪贴板与历史存储",
 	"remote_access":    "远程访问",
 	"accounts_login":   "账号与登录历史",
 	"system_integrity": "系统完整性与信任配置",
@@ -630,6 +631,21 @@ func scannedText(id string, s map[string]int) string {
 			if n := s[item.key]; n > 0 {
 				parts = append(parts, fmt.Sprintf("%d %s", n, item.label))
 			}
+		}
+		return strings.Join(parts, " · ")
+	case "clipboard":
+		var parts []string
+		if n := s["clipboard_running"]; n > 0 {
+			parts = append(parts, fmt.Sprintf("运行中 %d", n))
+		}
+		if n := s["clipboard_installed"]; n > 0 {
+			parts = append(parts, fmt.Sprintf("已安装 %d", n))
+		}
+		if n := s["clipboard_history_files"]; n > 0 {
+			parts = append(parts, fmt.Sprintf("历史文件 %d", n))
+		}
+		if n := s["clipboard_watchers"]; n > 0 {
+			parts = append(parts, fmt.Sprintf("监听进程 %d", n))
 		}
 		return strings.Join(parts, " · ")
 	case "system_integrity":
@@ -1202,6 +1218,92 @@ func renderCore(w io.Writer, st termStyle, rep model.Report) {
 					clients = clients[:8]
 				}
 				fmt.Fprintf(w, "  • %s (%d): %s%s\n", st.bold(g.Label), g.Count, strings.Join(clients, ", "), suffix)
+			}
+		}
+	}
+
+	// 6b. Clipboard managers, history metadata & background watchers.
+	if showSection("clipboard") {
+		cb := rep.Core.Clipboard
+		cbSub := fmt.Sprintf("运行中 %d · 已安装 %d · 历史文件 %d · 监听进程 %d（仅元信息，不读取内容）",
+			len(cb.Running), len(cb.Installed), len(cb.HistoryFiles), len(cb.Watchers))
+		numberedSection("📎", "剪贴板与历史存储", cbSub)
+		if len(cb.Running) == 0 && len(cb.Installed) == 0 && len(cb.HistoryFiles) == 0 && len(cb.Watchers) == 0 {
+			fmt.Fprintf(w, "  %s\n", st.dim("（未发现已知剪贴板管理工具、本地历史文件或后台监听进程）"))
+		}
+		if len(cb.Running) > 0 {
+			fmt.Fprintf(w, "  运行中工具 (%d):\n", len(cb.Running))
+			for _, t := range cb.Running {
+				cat := st.cyan("[专用管理器]")
+				if t.Category == "launcher" {
+					cat = st.dim("[效率启动器]")
+				}
+				uptime := ""
+				if t.Uptime != "" {
+					uptime = "  " + st.dim(t.Uptime)
+				}
+				parent := ""
+				if t.Parent != "" {
+					parent = "  " + st.dim("← "+shortParent(t.Parent))
+				}
+				fmt.Fprintf(w, "    • %s %s %s%s%s\n",
+					cat, st.bold(t.Name), st.dim(fmt.Sprintf("(pid %d)", t.PID)), uptime, parent)
+				if t.Exe != "" {
+					fmt.Fprintf(w, "        %s %s\n", st.dim("↳"), trimDisplay(t.Exe, 110))
+				}
+			}
+		}
+		if len(cb.Installed) > 0 {
+			fmt.Fprintf(w, "  已安装应用 (%d):\n", len(cb.Installed))
+			for _, app := range cb.Installed {
+				fmt.Fprintf(w, "    • %s\n", app)
+			}
+		}
+		if len(cb.HistoryFiles) > 0 {
+			fmt.Fprintf(w, "  本地历史存储文件 (%d):\n", len(cb.HistoryFiles))
+			for _, h := range cb.HistoryFiles {
+				size := fmtBytes(uint64(max(0, h.SizeBytes)))
+				mod := h.ModTime
+				if len(mod) >= 16 {
+					mod = strings.Replace(mod[:16], "T", " ", 1)
+				}
+				permStr := h.Mode
+				flag := ""
+				if h.LoosePerm {
+					permStr = st.yellow(h.Mode)
+					flag = "  " + st.boldYel("[⚑ 权限过宽]")
+				}
+				fmt.Fprintf(w, "    • %s %s  %s  %s  %s%s\n",
+					st.bold(padDisplay(h.Tool, 12)),
+					st.cyan(padDisplay(size, 9)),
+					permStr,
+					st.dim(mod),
+					trimDisplay(h.Path, 76),
+					flag,
+				)
+			}
+		}
+		if len(cb.Watchers) > 0 {
+			fmt.Fprintf(w, "  后台剪贴板监听进程 (%d):\n", len(cb.Watchers))
+			for _, cw := range cb.Watchers {
+				uptime := ""
+				if cw.Uptime != "" {
+					uptime = "  " + st.dim(cw.Uptime)
+				}
+				parent := ""
+				if cw.Parent != "" {
+					parent = "  " + st.dim("← "+shortParent(cw.Parent))
+				}
+				fmt.Fprintf(w, "    • %s %s%s%s  %s\n",
+					st.bold(cw.Process),
+					st.dim(fmt.Sprintf("(pid %d)", cw.PID)),
+					uptime,
+					parent,
+					st.red("[⚑ "+cw.Reason+"]"),
+				)
+				if cw.CMDLine != "" {
+					fmt.Fprintf(w, "        %s %s\n", st.dim("↳"), trimDisplay(cw.CMDLine, 110))
+				}
 			}
 		}
 	}

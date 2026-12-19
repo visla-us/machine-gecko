@@ -10,7 +10,7 @@
 
 **全局雷达 + 定向调查员**两阶段协作：
 
-- **独立跑 `gecko check`**：20～40 秒只读采集 9 大安全维度，终端按三章展示实时进度、全量事实清单与客观特征标记，**不下“安全/正常”的草率结论**。
+- **独立跑 `gecko check`**：20～40 秒只读采集 10 大安全维度，终端按三章展示实时进度、全量事实清单与客观特征标记，**不下“安全/正常”的草率结论**。
 - **配合 Agent 用**：gecko 负责快速、确定、脱敏的全局普查（JSON schema 2）；Agent 负责通读清单做语义研判，并在只读与隐私护栏内针对具体疑点自主定向深挖，输出分析报告。
 
 ## Quick Start
@@ -26,13 +26,13 @@ gecko check
 gecko check --json
 ```
 
-**在 Agent 中使用**：安装脚本已自动链接 Skill（`~/.agents/skills/machine-gecko`，存在 `~/.claude` 时同步链接）。在 pi / opencode / Claude Code / Codex / Cursor 里直接问：
+**在 Agent 中使用**：安装脚本默认链接 Skill 到 `~/.agents/skills/machine-gecko`（存在 `~/.claude` 时同步链接 `~/.claude/skills/machine-gecko`），也可用 `--skills-dir` 指定自定义目录。在 pi / opencode / Claude Code / Codex / Cursor 里直接问：
 
 > 帮我检查一下这台电脑有没有安全问题
 
 ![gecko in pi agent](docs/demo-agent.gif)
 
-## 采集什么（9 大维度）
+## 采集什么（10 大维度）
 
 | 模块 | 采集内容 |
 |---|---|
@@ -40,6 +40,7 @@ gecko check --json
 | `processes` | 非系统第三方进程去重清单（含父进程与并发真验签）、可疑路径/已删除程序、解释器脚本、Agent 免沙箱参数 |
 | `listeners` | 非回环 TCP 监听（含文件服务目录与失效绑定）、按进程聚合的非回环已建立外连 |
 | `privacy_grants` | macOS TCC 敏感隐私授权客户端（需给终端授予完全磁盘访问权限） |
+| `clipboard` | 剪贴板管理工具与效率启动器、本地历史文件元信息（仅大小/权限/时间，不读内容）、后台剪贴板监听/轮询进程 |
 | `remote_access` | 远控运行与已安装应用、sshd 生效配置、`~/.ssh` 权限与 `ProxyCommand`/`LocalCommand` |
 | `accounts_login` | 本地用户、UID 0、空密码、管理员组、来宾/自动登录、sudoers NOPASSWD（root 档）、远程/失败登录 |
 | `system_integrity` | hosts、shell rc、系统代理、自定义根证书、系统扩展/描述文件、已安装应用并发真验签、包校验、基线对比 |
@@ -70,18 +71,20 @@ printf '报告路径：%s\n' "$out"
 
 - **退出码**：`0` 采集完成（不代表安全）；`2` 参数错误或全部采集失败。
 - **macOS TCC**：需在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」授权终端，`sudo` 不能替代。
-- **卸载 / 本地安装**：`curl -fsSL https://github.com/visla-us/machine-gecko/releases/latest/download/install.sh | bash -s -- --uninstall`；或克隆仓库运行 `./install.sh`。
+- **指定 Skill 目录 / 卸载 / 本地安装**：
+  - 指定目录（可重复传多个或用 `:` 分隔，仅链接到指定目录）：`curl -fsSL https://github.com/visla-us/machine-gecko/releases/latest/download/install.sh | bash -s -- --skills-dir ~/.codex/skills --skills-dir ~/.cursor/skills`（也可通过环境变量 `GECKO_SKILLS_DIR`，或 `--no-skill` 仅装二进制）。
+  - 卸载 / 本地安装：`curl -fsSL https://github.com/visla-us/machine-gecko/releases/latest/download/install.sh | bash -s -- --uninstall`（自定义目录卸载时附带相同 `--skills-dir`）；或克隆仓库运行 `./install.sh`。
 
 ## 安全边界
 
 - **只读、不联网、不自动修复**：唯一写文件操作是显式 `gecko baseline save`（权限 `0600`）。
 - **凭据强制脱敏，事实如实展示**：Token、私钥、JWT、密码等输出前自动脱敏截断；用户名、IP、路径、端口、签名均保留原值便于核对。
-- **不碰隐私红线**：不读私钥、Keychain、浏览器数据或环境变量；`authorized_keys` 不输出公钥体。
+- **不碰隐私红线**：不读私钥、Keychain、浏览器数据、剪贴板正文/历史库内容或环境变量；`authorized_keys` 不输出公钥体。
 - **已知限制**：不覆盖 UDP、浏览器扩展、Windows；尚未在真实 Linux 主机做发布级端到端验证。
 
 ## 更多
 
-- [CHECKS.md](CHECKS.md) — 9 大采集项明细、finding kind 与 schema 2 JSON 示例
+- [CHECKS.md](CHECKS.md) — 10 大采集项明细、finding kind 与 schema 2 JSON 示例
 - [skill/SKILL.md](skill/SKILL.md) — Agent 两阶段研判与定向只读深挖规则
-- [RELEASE_NOTES.md](RELEASE_NOTES.md) — v0.2.0 更新说明
+- [RELEASE_NOTES.md](RELEASE_NOTES.md) — v0.2.1 更新说明
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 开发、构建与发布流程

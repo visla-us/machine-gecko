@@ -33,7 +33,7 @@ type Options struct {
 
 // checkIDs is also the order checks appear in the report.
 var checkIDs = []string{
-	"persistence", "processes", "listeners", "privacy_grants",
+	"persistence", "processes", "listeners", "privacy_grants", "clipboard",
 	"remote_access", "accounts_login", "system_integrity", "resources", "posture",
 }
 
@@ -75,6 +75,7 @@ type runner struct {
 var homeDependent = map[string]bool{
 	"persistence":      true,
 	"privacy_grants":   true,
+	"clipboard":        true,
 	"remote_access":    true,
 	"system_integrity": true,
 }
@@ -236,6 +237,8 @@ func Run(opts Options) model.Report {
 			res = runListeners(r)
 		case "privacy_grants":
 			res = runPrivacy(r)
+		case "clipboard":
+			res = runClipboard(r)
 		case "remote_access":
 			res = runRemoteAccess(r)
 		case "accounts_login":
@@ -381,6 +384,7 @@ var checkDescriptions = map[string]string{
 	"processes":        "可疑进程、解释器脚本与第三方进程",
 	"listeners":        "对外监听端口与已建立外连",
 	"privacy_grants":   "macOS 隐私授权（TCC）",
+	"clipboard":        "剪贴板管理工具、历史存储与后台监听",
 	"remote_access":    "远程桌面、远程登录与 SSH 配置",
 	"accounts_login":   "账号、权限与登录历史",
 	"system_integrity": "系统文件、代理、根证书与基线完整性",
@@ -399,11 +403,12 @@ var checkRank = map[string]int{
 	"processes":        1,
 	"listeners":        2,
 	"privacy_grants":   3,
-	"remote_access":    4,
-	"accounts_login":   5,
-	"system_integrity": 6,
-	"resources":        7,
-	"posture":          8,
+	"clipboard":        4,
+	"remote_access":    5,
+	"accounts_login":   6,
+	"system_integrity": 7,
+	"resources":        8,
+	"posture":          9,
 }
 
 func sortFindings(findings []model.Finding) {

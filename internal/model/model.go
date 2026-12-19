@@ -34,6 +34,7 @@ type Core struct {
 	Persistence CorePersistence `json:"persistence"`
 	Processes   CoreProcesses   `json:"processes"`
 	Privacy     CorePrivacy     `json:"privacy"`
+	Clipboard   CoreClipboard   `json:"clipboard"`
 	Apps        CoreApps        `json:"apps"`
 	Resources   CoreResources   `json:"resources"`
 	Integrity   CoreIntegrity   `json:"integrity"`
@@ -193,6 +194,44 @@ type PrivacyGrant struct {
 	Label   string   `json:"label"`
 	Count   int      `json:"count"`
 	Clients []string `json:"clients"`
+}
+
+// CoreClipboard holds factual metadata about clipboard managers, local
+// clipboard history files (size/permissions/mtime only — contents are never
+// read) and background clipboard-watching commands.
+type CoreClipboard struct {
+	Running      []ClipboardTool    `json:"running,omitempty"`
+	Installed    []string           `json:"installed,omitempty"`
+	HistoryFiles []ClipboardHistory `json:"history_files,omitempty"`
+	Watchers     []ClipboardWatcher `json:"watchers,omitempty"`
+}
+
+type ClipboardTool struct {
+	Name     string `json:"name"`
+	Category string `json:"category"` // "manager" or "launcher"
+	PID      int    `json:"pid"`
+	Exe      string `json:"exe,omitempty"`
+	Parent   string `json:"parent,omitempty"`
+	Uptime   string `json:"uptime,omitempty"`
+}
+
+type ClipboardHistory struct {
+	Tool      string `json:"tool"`
+	Path      string `json:"path"`
+	SizeBytes int64  `json:"size_bytes"`
+	Mode      string `json:"mode"`
+	ModTime   string `json:"mod_time,omitempty"`
+	LoosePerm bool   `json:"loose_perm,omitempty"`
+}
+
+type ClipboardWatcher struct {
+	PID     int    `json:"pid"`
+	Process string `json:"process"`
+	Exe     string `json:"exe,omitempty"`
+	Parent  string `json:"parent,omitempty"`
+	CMDLine string `json:"cmdline,omitempty"`
+	Uptime  string `json:"uptime,omitempty"`
+	Reason  string `json:"reason"`
 }
 
 // CoreApps summarizes installed macOS application bundles and their code

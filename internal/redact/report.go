@@ -103,6 +103,32 @@ func SanitizeReport(rep *model.Report) {
 		cleanStrings(g.Clients)
 	}
 
+	for i := range rep.Core.Clipboard.Running {
+		c := &rep.Core.Clipboard.Running[i]
+		c.Name = Clean(c.Name)
+		c.Category = Clean(c.Category)
+		c.Exe = Clean(c.Exe)
+		c.Parent = Clean(c.Parent)
+		c.Uptime = Clean(c.Uptime)
+	}
+	cleanStrings(rep.Core.Clipboard.Installed)
+	for i := range rep.Core.Clipboard.HistoryFiles {
+		h := &rep.Core.Clipboard.HistoryFiles[i]
+		h.Tool = Clean(h.Tool)
+		h.Path = Clean(h.Path)
+		h.Mode = Clean(h.Mode)
+		h.ModTime = Clean(h.ModTime)
+	}
+	for i := range rep.Core.Clipboard.Watchers {
+		w := &rep.Core.Clipboard.Watchers[i]
+		w.Process = Clean(w.Process)
+		w.Exe = Clean(w.Exe)
+		w.Parent = Clean(w.Parent)
+		w.CMDLine = Clean(w.CMDLine)
+		w.Uptime = Clean(w.Uptime)
+		w.Reason = Clean(w.Reason)
+	}
+
 	for i := range rep.Core.Apps.Items {
 		app := &rep.Core.Apps.Items[i]
 		app.Name = Clean(app.Name)
